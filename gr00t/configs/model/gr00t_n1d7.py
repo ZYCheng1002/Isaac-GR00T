@@ -33,22 +33,22 @@ class Gr00tN1d7Config(PretrainedConfig):
     """
 
     # Model identification
-    model_type: str = "Gr00tN1d7"
-    model_dtype: str = "bfloat16"  # Use bfloat16 for Flash Attention compatibility
+    model_type: str = "Gr00tN1d7"                       # 模型类型, 目前仅支持 Gr00tN1d7
+    model_dtype: str = "bfloat16"                       # 使用 bfloat16 以兼容 Flash Attention
 
-    # Backbone configuration
-    model_name: str = "nvidia/Cosmos-Reason2-2B"
-    backbone_model_type: str = "qwen"
-    model_revision: str | None = None
-    tune_top_llm_layers: int = 0  # Number of top LLM layers to tune
-    backbone_embedding_dim: int = 2048  # project_to_dim; must match Cosmos-Reason2-2B hidden size
-    tune_llm: bool = False
-    tune_visual: bool = False
-    select_layer: int = 12
-    reproject_vision: bool = False
-    use_flash_attention: bool = True
-    load_bf16: bool = False  # Enable BF16 loading
-    backbone_trainable_params_fp32: bool = True
+    #  Backbone configuration
+    model_name: str = "nvidia/Cosmos-Reason2-2B"        # backbone 模型名称
+    backbone_model_type: str = "qwen"                   # 模型类型
+    model_revision: str | None = None                   # HF 模型仓库版本，可指定分支、标签或提交 ID，默认 main
+    tune_top_llm_layers: int = 0                        # LLM 顶层微调层数, 0 表示冻结所有层
+    backbone_embedding_dim: int = 2048                  # Backbone 输出特征维度，供 Action Head 的交叉注意力使用
+    tune_llm: bool = False                              # 是否微调 LLM 部分, False 表示冻结 LLM
+    tune_visual: bool = False                           # 是否微调视觉部分, False 表示冻结视觉部分
+    select_layer: int = 12                              # 选择使用的 backbone 层数, 12 表示使用最后一层输出
+    reproject_vision: bool = False                      # 是否对视觉特征进行额外投影
+    use_flash_attention: bool = True                    # 
+    load_bf16: bool = False                             # Backbone 权重加载精度
+    backbone_trainable_params_fp32: bool = True         # Backbone 可训练参数的存储精度
 
     ### Processing parameters
     image_crop_size: tuple[int, int] | None = (230, 230)
