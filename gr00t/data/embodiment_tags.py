@@ -17,12 +17,12 @@ from enum import Enum
 
 
 """
-Embodiment tags are used to identify the robot embodiment in the data.
+GR00T 中统一管理机器人及工位身份标识的文件。
 
-Naming convention:
-<dataset>_<robot_name>
-
-If using multiple datasets, e.g. sim GR1 and real GR1, we can drop the dataset name and use only the robot name.
+它主要负责三个功能：
+1. 定义支持的 Embodiment 名称。
+2. 解析用户传入的机器人名称。
+3. 对不同训练阶段的 Embodiment 进行分类。
 """
 
 
@@ -144,13 +144,12 @@ class EmbodimentTag(Enum):
 
     @classmethod
     def resolve(cls, tag: "str | EmbodimentTag") -> "EmbodimentTag":
-        """Resolve a string to an EmbodimentTag, case-insensitively.
-
-        Matches by enum **name** first (e.g. ``"xdof"`` -> ``XDOF``), then by
-        enum **value** (e.g. ``"xdof_relative_eef_relative_joint"`` -> ``XDOF``).
-
-        Raises:
-            ValueError: If *tag* does not match any known embodiment.
+        """
+        将用户输入统一转换为枚举对象
+        Args:
+            tag (str | EmbodimentTag): 用户传入的机器人或工位身份标识
+        Returns:
+            EmbodimentTag: 内部使用的 EmbodimentTag 枚举对象
         """
         if isinstance(tag, cls):
             return tag
@@ -181,14 +180,14 @@ class EmbodimentTag(Enum):
 
     @classmethod
     def reverse_lookup(cls, value: str) -> "str":
-        """Map a tag value string back to its enum name, or return the value as-is."""
+        """根据内部字符串反查枚举名称"""
         for member in cls:
             if member.value == value:
                 return member.name
         return value
 
 
-# Module-level tag category sets (cannot be Enum class attributes).
+# 基座模型已经支持，可直接推理
 PRETRAIN_TAGS: frozenset[EmbodimentTag] = frozenset(
     {
         EmbodimentTag.OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT,
@@ -201,8 +200,8 @@ PRETRAIN_TAGS: frozenset[EmbodimentTag] = frozenset(
         EmbodimentTag.REAL_R1_PRO_SHARPA_MECKA,
     }
 )
-"""Tags baked into the base model (nvidia/GR00T-N1.7-3B) — usable without finetuning."""
 
+#官方预注册，需要对应的微调权重
 POSTTRAIN_TAGS: frozenset[EmbodimentTag] = frozenset(
     {
         EmbodimentTag.UNITREE_G1,
@@ -212,8 +211,8 @@ POSTTRAIN_TAGS: frozenset[EmbodimentTag] = frozenset(
         EmbodimentTag.LIBERO_PANDA,
     }
 )
-"""Tags that require a finetuned checkpoint."""
 
+# 自定义工位或机器人，需要自行微调
 FINETUNE_ONLY_TAGS: frozenset[EmbodimentTag] = frozenset(
     {
         EmbodimentTag.NEW_EMBODIMENT,
@@ -221,4 +220,3 @@ FINETUNE_ONLY_TAGS: frozenset[EmbodimentTag] = frozenset(
         EmbodimentTag.ROBOCASA_GR1_TABLETOP,
     }
 )
-"""Tags for custom robots (finetuning only, not in any shipped checkpoint)."""

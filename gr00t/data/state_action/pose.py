@@ -30,13 +30,11 @@ PoseT = TypeVar("PoseT", bound="Pose")
 
 def invert_transformation(T: NDArray[np.float64]) -> NDArray[np.float64]:
     """
-    Invert a homogeneous transformation matrix.
-
+    齐次变换矩阵求逆
     Args:
-        T: A 4x4 homogeneous transformation matrix
-
+        T: 4x4 齐次变换矩阵
     Returns:
-        The inverse of the transformation matrix (4x4)
+        4x4 齐次变换矩阵的逆
     """
     R = T[:3, :3]  # Extract the rotation matrix
     t = T[:3, 3]  # Extract the translation vector
@@ -59,14 +57,14 @@ def relative_transformation(
     T0: NDArray[np.float64], Tt: NDArray[np.float64]
 ) -> NDArray[np.float64]:
     """
-    Compute the relative transformation between two poses.
+    计算两个齐次变换矩阵之间的相对变换 T_relative = T0^{-1} * Tt
 
     Args:
-        T0: Initial 4x4 homogeneous transformation matrix
-        Tt: Current 4x4 homogeneous transformation matrix
+        T0: 初始 4x4 齐次变换矩阵
+        Tt: 当前 4x4 齐次变换矩阵
 
     Returns:
-        The relative transformation matrix (4x4) from T0 to Tt
+        T_relative: 相对变换矩阵，表示从 T0 到 Tt 的变换
     """
     # Relative transformation is T0^{-1} * Tt
     T_relative = invert_transformation(T0) @ Tt
@@ -74,17 +72,17 @@ def relative_transformation(
 
 
 class RotationType(Enum):
-    """Supported rotation representation types"""
+    """支持的旋转表示类型"""
 
-    QUAT = "quat"
-    EULER = "euler"
-    ROTVEC = "rotvec"
-    MATRIX = "matrix"
-    ROT6D = "rot6d"
+    QUAT = "quat"       # 四元数表示
+    EULER = "euler"     # 欧拉角表示
+    ROTVEC = "rotvec"   # 旋转向量表示
+    MATRIX = "matrix"   # 旋转矩阵表示
+    ROT6D = "rot6d"     # 6D旋转表示
 
 
 class EulerOrder(Enum):
-    """Common Euler angle conventions"""
+    """欧拉角顺序"""
 
     XYZ = "xyz"
     ZYX = "zyx"
@@ -95,7 +93,7 @@ class EulerOrder(Enum):
 
 
 class QuatOrder(Enum):
-    """Quaternion ordering conventions"""
+    """四元数顺序"""
 
     WXYZ = "wxyz"  # scalar-first (w, x, y, z)
     XYZW = "xyzw"  # scalar-last (x, y, z, w)
@@ -103,31 +101,27 @@ class QuatOrder(Enum):
 
 class Pose:
     """
-    Abstract base class for robot poses.
+    机器人位姿的抽象基类。
 
-    This class provides common functionality for different pose representations
-    including relative pose computation via the subtraction operator.
+    为关节位姿和末端执行器位姿提供统一的操作接口，通过重载减法运算符（-）计算两个位姿之间的相对变化
     """
 
     pose_type: str
 
     def __sub__(self: PoseT, other: PoseT) -> PoseT:
         """
-        Compute relative transformation between two poses.
-
-        For EndEffectorPose: Computes the relative transformation from other to self.
-        Result represents the transformation needed to go from other's frame to self's frame.
-
-        For JointPose: Computes the joint-space difference (self - other).
+        计算两个位姿之间的相对变换。
+        EndEffectorPose: 计算从 other 到 self 的相对变换。
+        JointPose: 计算关节空间的差值（self - other）。
 
         Args:
-            other: The reference pose to compute relative transformation from
+            other: 参考位姿，用于计算相对变换
 
         Returns:
-            Relative pose (same type as self)
+            相对位姿，类型与 self 相同
 
         Raises:
-            TypeError: If poses are not of the same type
+            TypeError: 如果两个位姿类型不同，则抛出异常
 
         Examples:
             # End-effector poses
@@ -314,11 +308,11 @@ class JointPose(Pose):
 
 class EndEffectorPose(Pose):
     """
-    Represents a single end-effector pose with translation and rotation components.
+    表示机器人末端执行器在笛卡尔空间中的单帧位姿。
+    位姿由平移（translation）和旋转（rotation）两部分组成，分别描述末端执行器的位置和朝向。
 
-    This class handles Cartesian space representations of robot end-effector poses,
-    supporting multiple rotation representations (quaternions, Euler angles, rotation
-    vectors, rotation matrices, etc.).
+    支持多种旋转表示方式（四元数、欧拉角、旋转向量、旋转矩阵、6D旋转表示）
+    及其相互转换，并通过齐次变换矩阵实现相对位姿的计算。
 
     Examples:
         # Create with quaternion (wxyz order)
@@ -376,16 +370,15 @@ class EndEffectorPose(Pose):
         degrees: bool = True,
     ):
         """
-        Initialize an end-effector pose.
+        初始化末端执行器位姿
 
         Args:
-            translation: Translation vector [x, y, z]
-            rotation: Rotation in specified format
-            rotation_type: Type of rotation ("quat", "euler", "rotvec", "matrix", "rot6d")
-            rotation_order: Order/convention for the rotation type
-            homogeneous: Homogeneous transformation matrix (4, 4)
-                        If provided, overrides translation and rotation
-            degrees: For Euler angles, whether the input is in degrees (default True)
+            translation: 平移向量 [x, y, z]
+            rotation: 旋转表示，类型由 rotation_type 指定
+            rotation_type: 旋转类型 ("quat", "euler", "rotvec", "matrix", "rot6d")
+            rotation_order: 旋转顺序/约定
+            homogeneous: 齐次变换矩阵 (4, 4)，如果提供，则覆盖 translation 和 rotation
+            degrees: 对于欧拉角，输入是否为角度
         """
         super().__init__()
 

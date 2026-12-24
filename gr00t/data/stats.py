@@ -16,7 +16,7 @@
 # limitations under the License.
 
 """
-Calculate dataset statistics for LeRobot datasets.
+数据集统计量生成模块，负责为 State 和 Action 的归一化提供统计依据
 
 Usage:
     python gr00t/data/stats.py --dataset-path <dataset_path> --embodiment-tag <embodiment_tag>

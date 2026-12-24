@@ -34,53 +34,43 @@ class SingleDatasetConfig:
     """
 
     # Path to the dataset root directory (can be strings or dicts for complex configs)
-    dataset_paths: List[Any]
+    dataset_paths: List[Any]                    # 数据集根目录列表，支持多个数据集路径
 
     # Robot embodiment identifier (e.g. "gr1", "franka")
-    embodiment_tag: Optional[str] = None
+    embodiment_tag: Optional[str] = None        # 机器人或工位标识，决定使用哪套模态配置
 
     # Relative sampling probability (will be normalised across the list)
-    mix_ratio: float = 1.0
+    mix_ratio: float = 1.0                      # 多数据集混合训练时的相对采样权重
 
-    dataset_type: str = "physical_embodiment"
+    dataset_type: str = "physical_embodiment"   # 数据集类型，当前主要用于配置校验
 
     # Optional validation dataset path for open-loop evaluation
     # If not provided, falls back to dataset_paths for evaluation
-    val_dataset_path: Optional[str] = None
+    val_dataset_path: Optional[str] = None      # 开环评估的验证集路径，当前训练流程未使用
 
 
 @dataclass
 class DataConfig:
     """Dataset configuration (supports single or multiple datasets)."""
 
-    # Leave empty by default for backwards-compatibility with the original
-    # single-dataset workflow.  Users can supply one or more configs via CLI or
-    # YAML when they need mixing.
+    # 数据集及模态配置
     datasets: List[SingleDatasetConfig] = field(default_factory=list)
 
-    # Modality configs
-    # There are three sources of modality configs:
-    # 1. Default modality configs in code: gr00t/configs/data/embodiment_configs.py
-    # 2. Modality configs supplied through command line: --data.modality_configs (although rare and inconvenient)
-    # 1 and 2 are unified through `config.data.modality_configs`.
-    # 3. modality configs saved in the pretrained checkpoint.
-    #
-    # Supplied via code defaults / a `--load-config-path` YAML / the pretrained
-    # checkpoint, not typed on the CLI, so it is hidden from tyro with Suppress.
+    # 各工位的模态配置，包括相机、状态、动作、语言及时间索引
     modality_configs: Annotated[dict[str, dict[str, ModalityConfig]], tyro.conf.Suppress] = field(
         default_factory=lambda: MODALITY_CONFIGS
     )
 
-    # Sharded dataset configuration
-    download_cache: bool = False
-    shard_size: int = 2**10
-    episode_sampling_rate: float = 0.1
-    num_shards_per_epoch: int = int(1e5)
+    # 数据分片配置
+    download_cache: bool = False                    # 下载缓存开关，当前训练流程未使用
+    shard_size: int = 2**10                         # 每个数据分片的目标样本数量，默认 1024
+    episode_sampling_rate: float = 0.1              # 每条轨迹拆分时，每个子集约占轨迹的比例
+    num_shards_per_epoch: int = int(1e5)            # 每个 epoch 调度的分片数量，默认 100000
     # When set, replaces per-dataset mix_ratio weights with len(dataset)^alpha weights.
-    ds_weights_alpha: float | None = None
+    ds_weights_alpha: float | None = None           # 根据数据集规模计算混合采样权重的指数
 
     # Override statistics from the pretrained checkpoint
-    override_pretraining_statistics: bool = True
+    override_pretraining_statistics: bool = True    # 使用当前数据集的归一化统计量覆盖预训练统计量
 
     # General task / mode config (shared across datasets)
     mode: str = "single_turn"
@@ -102,6 +92,6 @@ class DataConfig:
     # "fast" loader settings; see FAST_LOADER_DEFAULTS in fast_sharded_dataset.py.
     fast_loader: Annotated[dict[str, Any], tyro.conf.Suppress] = field(default_factory=dict)
 
-    # DP Image Config
-    image_crop_size: List[int] = field(default_factory=lambda: [244, 244])
-    image_target_size: List[int] = field(default_factory=lambda: [224, 224])
+    # DP 图像配置（当前 GR00T N1.7 未使用）
+    image_crop_size: List[int] = field(default_factory=lambda: [244, 244])      # 图像裁剪尺寸
+    image_target_size: List[int] = field(default_factory=lambda: [224, 224])    # 图像目标尺寸

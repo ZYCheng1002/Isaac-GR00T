@@ -13,6 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""
+GR00T N1.7 根据图像、语言指令和机器人状态，一次生成一段动作。
+
+Gr00tN1d7用同一份 Gr00tN1d7Config 构建图文骨干网络和动作头。
+骨干网络提取图文特征，动作头结合这些特征和状态生成动作。
+
+Gr00tN1d7ActionHead 的训练和推理共用同一个速度预测网络。
+训练时，forward 在噪声与示范动作之间采样一个中间点，学习该点的速度。
+推理时，get_action 编码一次观测，get_action_with_features 反复预测速度并更新整段动作。
+
+下文用 B 表示批大小，L 表示图文序列长度，T 表示状态历史帧数（state_history_length），
+H、D 分别表示补齐后的动作步数（action_horizon）和每步的动作维度（max_action_dim）。
+"""
+
 import logging
 from typing import Any, Tuple
 
@@ -38,6 +52,7 @@ logger = logging.getLogger(__name__)
 def _expand_action_mask(
     action_mask: torch.Tensor | None, actions: torch.Tensor
 ) -> torch.Tensor | None:
+    """将逐步掩码 [B, H, 1] 或逐元素掩码 [B, H, D] 统一为动作的形状，1 表示有效。"""
     if action_mask is None:
         return None
     if action_mask.ndim != 3 or action_mask.shape[:2] != actions.shape[:2]:
@@ -53,20 +68,30 @@ def _expand_action_mask(
 
 
 class Gr00tN1d7ActionHead(nn.Module):
-    """Action head component for flow matching diffusion policy."""
+    """用流匹配（Flow Matching）学习从高斯噪声到归一化动作的速度场。
+
+    以 Gr00tN1d7Config 的默认值为例，状态编码成 1 个 token，40 步动作各占 1 个。
+    扩散 Transformer（DiT）接收 [B, 41, 1536]，通过交叉注意力读取 [B, L, 2048]的图文特征，输出 [B, 41, 1024]。
+    解码后取末尾 40 个位置，得到 [B, 40, 132] 的速度。
+    """
 
     supports_gradient_checkpointing = True
 
     def __init__(self, config: Gr00tN1d7Config):
         super().__init__()
+        # 兼容缺少这两个字段的旧检查点。加载后仍为 None 时沿用旧的填充处理方式。
         if config.strict_vl_padding_mask is None:
             config.strict_vl_padding_mask = False
         if config.strict_action_padding_mask is None:
             config.strict_action_padding_mask = False
         self.config = config
+        # 编码器输出宽度 input_embedding_dim 需匹配 DiT 的注意力头数 × 每头维度。
+        # 解码器输入宽度 hidden_size 需匹配 diffusion_model_cfg 中的 output_dim。
         self.hidden_size = config.hidden_size
         self.input_embedding_dim = config.input_embedding_dim
 
+        # 默认的 AlternateVLDiT 让不同交叉注意力层分别读取图像与非图像 token。
+        # 普通 DiT 的交叉注意力层读取整段图文特征。
         if config.use_alternate_vl_dit:
             self.model = AlternateVLDiT(
                 **config.diffusion_model_cfg,
@@ -84,6 +109,8 @@ class Gr00tN1d7ActionHead(nn.Module):
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
 
+        # 不同机器人共享 DiT。下面三个模块按每条样本的 embodiment_id 选择投影权重，
+        # 将各自的状态和动作映射到共享特征空间，再把 DiT 的输出映射回动作空间。
         self.state_encoder = CategorySpecificMLP(
             num_categories=config.max_num_embodiments,
             input_dim=config.max_state_dim * config.state_history_length,
@@ -102,6 +129,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             output_dim=self.action_dim,
         )
 
+        # 图文特征在送入 DiT 前可先做 LayerNorm 和自注意力，序列长度 L 保持不变。
         self.vlln = (
             nn.LayerNorm(config.backbone_embedding_dim) if config.use_vlln else nn.Identity()
         )
@@ -111,6 +139,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             self.vl_self_attention = SelfAttentionTransformer(**vl_self_attention_cfg)
         else:
             self.vl_self_attention = nn.Identity()
+        # 这个标志仅控制图文自注意力。若使用绝对位置编码，左填充还会改变真实
+        # token 的位置，仅屏蔽填充无法消除这种影响。DiT 的交叉注意力单独处理掩码。
         self.mask_vl_padding = config.strict_vl_padding_mask and not isinstance(
             self.vl_self_attention, nn.Identity
         )
@@ -127,20 +157,11 @@ class Gr00tN1d7ActionHead(nn.Module):
             self.position_embedding = nn.Embedding(config.max_seq_len, self.input_embedding_dim)
             nn.init.normal_(self.position_embedding.weight, mean=0.0, std=0.02)
 
-        # State dropout parameters
         self.state_dropout_prob = config.state_dropout_prob
 
-        # Pin the time-sampling Beta to CPU/fp32 explicitly. The action head can
-        # be instantiated under a meta / no_init_weights default-device context
-        # (e.g. nested from_pretrained). A Beta built from bare Python floats
-        # would then place its concentration tensors on the meta device (or in
-        # the active default dtype, e.g. bf16). With validate_args enabled that
-        # already fails here in __init__ (Beta's internal .item() check cannot
-        # run on meta); even with validation off, sample_time would later raise
-        # or return garbage. Explicit device/dtype here makes the sampler depend
-        # only on the config, not on the construction-time device/dtype context,
-        # so the noise schedule is identical across SDPA/FA2/FA4 and meta vs.
-        # real-device loads. config is the canonical source for these values.
+        # from_pretrained 可能在 meta 设备或默认 bf16 的上下文中构建动作头。
+        # meta 张量没有实际数据，Beta 无法校验参数或正常采样。显式用 CPU/float32
+        # 保存分布参数，避免加载方式影响时间采样，采样后再转到动作所在设备和精度。
         self.beta_dist = Beta(
             torch.tensor(float(config.noise_beta_alpha), dtype=torch.float32, device="cpu"),
             torch.tensor(float(config.noise_beta_beta), dtype=torch.float32, device="cpu"),
@@ -153,6 +174,7 @@ class Gr00tN1d7ActionHead(nn.Module):
     def set_trainable_parameters(
         self, tune_projector: bool, tune_diffusion_model: bool, tune_vlln: bool
     ):
+        """分别控制投影层（含动作位置编码）、DiT 和图文特征处理层是否参与微调。"""
         self.tune_projector = tune_projector
         self.tune_diffusion_model = tune_diffusion_model
         self.tune_vlln = tune_vlln
@@ -172,7 +194,6 @@ class Gr00tN1d7ActionHead(nn.Module):
         logger.debug(f"Tune action head projector: {self.tune_projector}")
         logger.debug(f"Tune action head diffusion model: {self.tune_diffusion_model}")
         logger.debug(f"Tune action head vlln: {self.tune_vlln}")
-        # Check if any parameters are still trainable. If not, log a warning.
         if not tune_projector and not tune_diffusion_model and not tune_vlln:
             for name, p in self.named_parameters():
                 if p.requires_grad:
@@ -181,10 +202,9 @@ class Gr00tN1d7ActionHead(nn.Module):
             logger.warning("No action head trainable parameters found.")
 
     def set_frozen_modules_to_eval_mode(self):
-        """
-        Huggingface will call model.train() at each training_step. To ensure
-        the expected behaviors for modules like dropout, batchnorm, etc., we
-        need to call model.eval() for the frozen modules.
+        """训练器调用 model.train() 后，将冻结的子模块切回评估模式。
+
+        requires_grad=False 只关闭参数梯度，Dropout 等层的行为仍由训练模式决定。
         """
         if self.training:
             if not self.tune_projector:
@@ -200,11 +220,13 @@ class Gr00tN1d7ActionHead(nn.Module):
                 self.vl_self_attention.eval()
 
     def sample_time(self, batch_size, device, dtype):
+        """每条样本独立采样一个流匹配时间 t，整段 H 步动作共享这个 t。"""
         sample = self.beta_dist.sample([batch_size]).to(device, dtype=dtype)
         sample = (1 - sample) * self.config.noise_s
         return sample
 
     def process_backbone_output(self, backbone_output: BatchFeature) -> BatchFeature:
+        """更新 backbone_output 中的图文特征，保留原来的有效位置掩码和图像掩码。"""
         backbone_features = backbone_output["backbone_features"]
         backbone_features = self.vlln(backbone_features)
         if self.mask_vl_padding:
@@ -217,43 +239,27 @@ class Gr00tN1d7ActionHead(nn.Module):
         return backbone_output
 
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
-        """
-        Forward pass through the action head.
+        """训练时，给定图文和状态，在随机时间 t 预测整段动作的流匹配速度。
 
-        Args:
-            backbone_output: Output from the backbone model containing:
-                - backbone_features: [B, seq_len, backbone_embedding_dim]
-                - backbone_attention_mask: [B, seq_len]
-            action_input: Input containing:
-                - state: [B, state_dim]
-                - action: [B, action_horizon, action_dim] (during training)
-                - embodiment_id: [B] (embodiment IDs)
-                - action_mask: [B, action_horizon, action_dim]
+        backbone_output 提供 [B, L, backbone_embedding_dim] 的图文特征和 [B, L] 的掩码。
+        action_input 包含状态 [B, T, max_state_dim]、示范动作 [B, H, D]、
+        action_mask 和选择投影权重的 embodiment_id [B]。
 
-        Returns:
-            BatchFeature containing:
-                - loss: action prediction loss
+        返回标量 loss、逐元素损失 action_loss、动作掩码以及图文和状态特征。
         """
-        # Set frozen modules to eval
         self.set_frozen_modules_to_eval_mode()
 
+        # 1. 编码条件。图文保留 L 个 token，T 帧状态沿特征维展平，共用一个 token。
         backbone_output = self.process_backbone_output(backbone_output)
-
-        # Get vision and language embeddings.
         vl_embeds = backbone_output.backbone_features
         device = vl_embeds.device
-
-        # Get embodiment ID.
         embodiment_id = action_input.embodiment_id
 
-        # Handle state history
         assert action_input.state.shape[1] == self.config.state_history_length
         action_input.state = action_input.state.view(action_input.state.shape[0], 1, -1)
-
-        # Embed state.
         state_features = self.state_encoder(action_input.state, embodiment_id)
 
-        # Dropout state features (training only): zero out dropped states.
+        # 按样本随机清零整个状态 token，保留它在序列中的位置。
         if self.training and self.state_dropout_prob > 0:
             do_dropout = (
                 torch.rand(state_features.shape[0], device=state_features.device)
@@ -262,7 +268,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             do_dropout = do_dropout[:, None, None].to(dtype=state_features.dtype)
             state_features = state_features * (1 - do_dropout)
 
-        # Embed noised action trajectory.
+        # 2. 训练始终用 action_mask 排除填充位置的损失。严格模式还会在编码前
+        # 清零无效维度的动作和噪声，避免它们影响同一步内其他维度的预测。
         actions = action_input.action
         action_mask = _expand_action_mask(action_input.action_mask, actions)
         if action_mask is None:
@@ -274,21 +281,25 @@ class Gr00tN1d7ActionHead(nn.Module):
         if strict_action_mask is not None:
             noise = noise * strict_action_mask
         t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
-        t = t[:, None, None]  # shape (B,1,1) for broadcast
+        t = t[:, None, None]  # [B, 1, 1]，沿动作步和动作维度广播。
 
+        # 3. 沿直线从噪声 ε（t=0）走向示范动作 a（t=1）。
+        # x_t = (1-t)ε + t·a，对 t 求导得监督目标 v = a - ε。
+        # 这里的速度描述整段动作随 t 的变化，与机器人的关节速度含义不同。
         noisy_trajectory = (1 - t) * noise + t * actions
         velocity = actions - noise
         action_token_mask = None
         if strict_action_mask is not None:
             noisy_trajectory = noisy_trajectory * strict_action_mask
             velocity = velocity * strict_action_mask
+            # [B, H, D] → [B, H]，某一步只要有一个有效维度就保留该 token。
             action_token_mask = strict_action_mask.any(dim=-1)
 
-        # Convert (continuous) t -> discrete if needed
+        # 4. 插值用连续时间 t，动作编码器和 DiT 接收离散时间桶编号 [B]。
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
         action_features = self.action_encoder(noisy_trajectory, t_discretized, embodiment_id)
 
-        # Maybe add position embedding.
+        # 同一条轨迹的所有动作共享 t，位置编码用 0 到 H-1 区分各步的先后顺序。
         if self.config.add_pos_embed:
             pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
             pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
@@ -298,10 +309,12 @@ class Gr00tN1d7ActionHead(nn.Module):
                 dtype=action_features.dtype
             )
 
-        # Join vision, language, state and action embedding along sequence dimension.
+        # 5. DiT 的输入序列为 [状态, 动作 0, ..., 动作 H-1]，形状 [B, 1+H, input_embedding_dim]。
+        # 图文特征通过 encoder_hidden_states 单独传入，作为交叉注意力的键和值。
         sa_embs = torch.cat((state_features, action_features), dim=1)
         hidden_attention_mask = None
         if action_token_mask is not None:
+            # 自注意力保留首位状态 token，屏蔽整步都为填充的动作 token。
             hidden_attention_mask = torch.cat(
                 (
                     torch.ones(state_features.shape[:2], device=device, dtype=torch.bool),
@@ -311,6 +324,8 @@ class Gr00tN1d7ActionHead(nn.Module):
             )
         vl_attn_mask = backbone_output.backbone_attention_mask
 
+        # 交替版始终用有效位置掩码筛选图像和非图像 token。
+        # 普通版只在 strict_vl_padding_mask 开启时屏蔽图文填充。
         if self.config.use_alternate_vl_dit:
             image_mask = backbone_output.image_mask
             backbone_attention_mask = backbone_output.backbone_attention_mask
@@ -334,12 +349,13 @@ class Gr00tN1d7ActionHead(nn.Module):
                 hidden_attention_mask=hidden_attention_mask,
             )
 
+        # 6. 解码器对所有位置做投影。跳过首位状态，pred_actions 是 H 步的预测速度。
         pred = self.action_decoder(model_output, embodiment_id)
         pred_actions = pred[:, -actions.shape[1] :]
         if strict_action_mask is not None:
             pred_actions = pred_actions * strict_action_mask
 
-        # Slice out only the action portion of pred and target.
+        # 在整个批次的有效动作元素上求均方误差，分母按有效标量个数计算。
         action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
         loss = action_loss.sum() / (action_mask.sum() + 1e-6)
 
@@ -354,36 +370,19 @@ class Gr00tN1d7ActionHead(nn.Module):
     def _encode_features(
         self, backbone_output: BatchFeature, action_input: BatchFeature
     ) -> BatchFeature:
-        """
-        Encode features for the action head.
+        """推理时只编码一次观测，后续每次更新动作都复用这两组特征。
 
-        Args:
-            backbone_output: Output from the backbone model containing:
-                - backbone_features: [B, seq_len, backbone_embedding_dim]
-                - backbone_attention_mask: [B, seq_len]
-            action_input: Input containing:
-                - state: [B, state_history_length, max_state_dim]
-                - embodiment_id: [B] (embodiment IDs)
-
-        Returns:
-            BatchFeature containing:
-                - backbone_features: [B, seq_len, backbone_embedding_dim]
-                - state_features: [B, 1, input_embedding_dim]
+        返回图文特征 [B, L, backbone_embedding_dim] 和状态特征 [B, 1, input_embedding_dim]。
         """
         backbone_output = self.process_backbone_output(backbone_output)
-
-        # Get vision and language embeddings.
         vl_embeds = backbone_output.backbone_features
         embodiment_id = action_input.embodiment_id
 
-        # Handle state history: if we have fewer timesteps than expected, repeat to fill
+        # 调用方须提供完整的 T 帧状态，与训练时一样展平为 [B, 1, T * max_state_dim]。
         state = action_input.state
         current_T = state.shape[1]
         assert current_T == self.config.state_history_length, "current_T != state_history_length"
-        # Reshape state from [B, state_history_length, max_state_dim] to [B, 1, state_history_length * max_state_dim]
         state = state.view(state.shape[0], 1, -1)
-
-        # Embed state.
         state_features = self.state_encoder(state, embodiment_id)
 
         return BatchFeature(data={"backbone_features": vl_embeds, "state_features": state_features})
@@ -398,18 +397,14 @@ class Gr00tN1d7ActionHead(nn.Module):
         action_input: BatchFeature,
         options: dict[str, Any] | None = None,
     ) -> BatchFeature:
-        """
-        Generate actions using the flow matching diffusion process.
+        """从初始轨迹出发，沿预测速度场做 N 次欧拉更新，得到整段动作。
 
-        Args:
-            backbone_features: [B, seq_len, backbone_embedding_dim]
-            state_features: [B, state_horizon, input_embedding_dim]
-            embodiment_id: [B] (embodiment IDs)
-            backbone_output: Output from the backbone model
+        backbone_features 和 state_features 来自 _encode_features，backbone_output
+        还提供图文掩码。若 action_input 带有上一段动作，则按 options 设置重叠区。
         """
         vl_embeds = backbone_features
 
-        # Set initial actions as the sampled noise.
+        # 1. 为每条样本生成 [H, D] 的初始高斯噪声，对应训练插值的 t=0。
         batch_size = vl_embeds.shape[0]
         device = vl_embeds.device
         actions = torch.randn(
@@ -418,9 +413,11 @@ class Gr00tN1d7ActionHead(nn.Module):
             device=device,
         )
 
+        # H 是动作步数，N 是生成这 H 步动作所需的迭代次数。vel_strength 控制各元素的更新幅度。
         dt = 1.0 / self.num_inference_timesteps
         vel_strength = torch.ones_like(actions)
         action_mask = None
+        # 严格模式下，即使没有示范动作，也需要处理器按机器人的有效步数和维度提供掩码。
         if self.config.strict_action_padding_mask:
             action_mask = _expand_action_mask(action_input.get("action_mask"), actions)
             if action_mask is None:
@@ -441,12 +438,9 @@ class Gr00tN1d7ActionHead(nn.Module):
                 dim=1,
             )
 
+        # 2. 可选的实时动作分块（RTC）。推理时传入的 action 是上一段动作，
+        # 用它的末尾初始化新段的开头，使连续两次预测能平滑衔接。
         if "action" in action_input:
-            # If action in input when doing get action, it means we want to use RTC.
-            # action_horizon is the action horizon of the input action.
-            # rtc_overlap_steps is the number of steps to overlap with the previous action chunks.
-            # rtc_frozen_steps is the number of steps to freeze the action, which is the latency of the policy inference.
-            # rtc_ramp_rate is the rate of the ramp of denoising the actions.
             assert options is not None, "options is not None"
             assert "action_horizon" in options, "action_horizon is not in options"
             assert "rtc_overlap_steps" in options, "rtc_overlap_steps is not in options"
@@ -455,43 +449,39 @@ class Gr00tN1d7ActionHead(nn.Module):
 
             action_horizon_before_padding = options["action_horizon"]
 
-            # Use previous action instead of pure noise to do inpainting
+            # 按上一段补齐前的有效长度取最后 rtc_overlap_steps 步，避开尾部填充。
             actions[:, : options["rtc_overlap_steps"], :] = action_input["action"][
                 :,
                 action_horizon_before_padding
                 - options["rtc_overlap_steps"] : action_horizon_before_padding,
                 :,
             ]
+            # 推理延迟期间会执行的前 rtc_frozen_steps 步保持不变。
+            # 重叠区剩余位置越靠后，允许更新的幅度越大，rtc_ramp_rate 控制增长曲线。
             vel_strength[:, : options["rtc_frozen_steps"], :] = 0.0
-            # NOTE: use an exponential ramp strength to set the remaining unfrozen rtc_steps
             intermediate_steps = options["rtc_overlap_steps"] - options["rtc_frozen_steps"]
-            # Create exponential ramp from 0 to 1 over intermediate steps
             t = torch.linspace(0.0, 1.0, intermediate_steps + 2, device=device)
             ramp = 1 - torch.exp(-options["rtc_ramp_rate"] * t)
-            ramp = ramp / ramp[-1].clamp_min(1e-8)  # normalize to [0,1]
-            ramp = ramp[
-                1:-1
-            ]  # we will only take the middle part of the ramp, ignore the 0.0 and 1.0
-            # Apply ramp to the intermediate steps [batch, intermediate_steps, action_dim]
+            ramp = ramp / ramp[-1].clamp_min(1e-8)
+            ramp = ramp[1:-1]  # 去掉两端的 0 和 1，仅取过渡段的权重。
             vel_strength[
                 :,
                 options["rtc_frozen_steps"] : options["rtc_overlap_steps"],
                 :,
             ] = ramp[None, :, None].to(device)
 
-        # Run denoising steps.
+        # 3. 每次都更新整段轨迹。默认 N=4、时间桶数为 1000，依次用 0、250、500、750。
         for t in range(self.num_inference_timesteps):
-            t_cont = t / float(self.num_inference_timesteps)  # e.g. goes 0, 1/N, 2/N, ...
+            t_cont = t / float(self.num_inference_timesteps)  # 在每个积分区间的起点预测速度。
             t_discretized = int(t_cont * self.num_timestep_buckets)
 
-            # Embed noised action trajectory.
+            # 轨迹和生成时间每轮都在变，因此需要重新编码动作。
             if action_mask is not None:
                 actions = actions * action_mask
             timesteps_tensor = torch.full(
                 size=(batch_size,), fill_value=t_discretized, device=device
             )
             action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
-            # Add position embedding.
             if self.config.add_pos_embed:
                 pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
                 pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
@@ -501,10 +491,9 @@ class Gr00tN1d7ActionHead(nn.Module):
                     dtype=action_features.dtype
                 )
 
-            # Join vision, language, state and action embedding along sequence dimension.
+            # 与训练一致，状态和动作拼成 1+H 个 token，图文特征仍由交叉注意力读取。
             sa_embs = torch.cat((state_features, action_features), dim=1)
 
-            # Run model forward.
             if self.config.use_alternate_vl_dit:
                 model_output = self.model(
                     hidden_states=sa_embs,
@@ -532,7 +521,7 @@ class Gr00tN1d7ActionHead(nn.Module):
             if action_mask is not None:
                 pred_velocity = pred_velocity * action_mask
 
-            # Update actions using euler integration.
+            # 对应训练中的 dx_t/dt = v。普通推理时，有效位置按 x_{t+dt} = x_t + dt·v 更新。
             actions = actions + dt * pred_velocity * vel_strength
             if action_mask is not None:
                 actions = actions * action_mask
@@ -552,20 +541,10 @@ class Gr00tN1d7ActionHead(nn.Module):
         action_input: BatchFeature,
         options: dict[str, Any] | None = None,
     ) -> BatchFeature:
-        """
-        Generate actions using the flow matching diffusion process.
+        """根据图文特征、状态 [B, T, max_state_dim] 和 embodiment_id [B] 生成动作。
 
-        Args:
-            backbone_output: Output from the backbone model containing:
-                - backbone_features: [B, seq_len, backbone_embedding_dim]
-                - backbone_attention_mask: [B, seq_len]
-            action_input: Input containing:
-                - state: [B, state_dim]
-                - embodiment_id: [B] (embodiment IDs)
-
-        Returns:
-            BatchFeature containing:
-                - action_pred: [B, action_horizon, action_dim] predicted actions
+        action_pred [B, H, D] 仍是归一化后的动作。Gr00tPolicy 调用处理器的
+        decode_action 去掉填充、按动作组拆分，并还原为机器人使用的物理单位。
         """
         features = self._encode_features(backbone_output, action_input)
         return self.get_action_with_features(
@@ -586,13 +565,13 @@ class Gr00tN1d7ActionHead(nn.Module):
         return next(iter(self.parameters())).dtype
 
     def prepare_input(self, batch: dict) -> BatchFeature:
-        """Prepare input batch for the action head."""
+        """用 BatchFeature 包装整批数据，便于动作头通过属性名访问各字段。"""
         return BatchFeature(data=batch)
 
 
 def get_backbone_cls(config: Gr00tN1d7Config):
-    if "nvidia/Cosmos-Reason2" in config.model_name or "Qwen/Qwen3-VL" in config.model_name:
-        # We import here as Qwen3Backbone depends on newer transformers versions than the rest of the code.
+    if "Cosmos-Reason2" in config.model_name or "Qwen3-VL" in config.model_name:
+        # Qwen3Backbone 依赖较新版 transformers，选定骨干网络后再导入。
         from gr00t.model.modules.qwen3_backbone import Qwen3Backbone
 
         return Qwen3Backbone
@@ -601,8 +580,9 @@ def get_backbone_cls(config: Gr00tN1d7Config):
 
 
 class Gr00tN1d7(PreTrainedModel):
-    """Gr00tN1d7: VLA model with Cosmos-Reason2-2B (Qwen3-VL) backbone."""
+    """视觉、语言、动作（VLA）模型的总入口。训练调用 forward，生成动作调用 get_action。"""
 
+    # 配置类定义在 gr00t/configs/model/gr00t_n1d7.py，检查点可覆盖其中的默认值。
     config_class = Gr00tN1d7Config
     supports_gradient_checkpointing = True
 
@@ -611,24 +591,16 @@ class Gr00tN1d7(PreTrainedModel):
         config: Gr00tN1d7Config,
         transformers_loading_kwargs: dict = {"trust_remote_code": True},
     ):
-        """
-        Initialize Gr00tN1d7 model.
+        """用同一份 config 构建骨干网络、动作头和图文数据组装器。
 
-        Args:
-            config: Model configuration
-            transformers_loading_kwargs: Dict with transformers loading parameters:
-                - transformers_trust_remote_code: Whether to trust remote code when loading from HF Hub
-                - transformers_local_files_only: Whether to only use local files
-                - model_revision: Specific model revision to use
-                - transformers_cache_dir: Directory to cache downloaded models
-                - transformers_access_token: HuggingFace access token for gated models
-
-        Note: During training, transformers parameters are passed from training config.
-              During inference (e.g., from_pretrained), defaults are used.
+        transformers_loading_kwargs 传给骨干网络和图文处理器的 from_pretrained。
+        训练时由 setup.py 组装 trust_remote_code、local_files_only、revision、cache_dir 和 token。
         """
         super().__init__(config)
         self.config = config
 
+        # 默认的 Cosmos-Reason2-2B 使用 Qwen3-VL 架构。select_layer 指定保留的
+        # 语言模型层数，最后一个保留层的隐藏状态作为图文特征。
         backbone_cls = get_backbone_cls(config)
         self.backbone = backbone_cls(
             model_name=config.model_name,
@@ -643,7 +615,6 @@ class Gr00tN1d7(PreTrainedModel):
             transformers_loading_kwargs=transformers_loading_kwargs,
         )
 
-        # Initialize action head
         self.action_head = Gr00tN1d7ActionHead(config)
         from .processing_gr00t_n1d7 import Gr00tN1d7DataCollator
 
@@ -654,26 +625,25 @@ class Gr00tN1d7(PreTrainedModel):
         )
 
     def prepare_input(self, inputs: dict) -> Tuple[BatchFeature, BatchFeature]:
-        """Prepare inputs for backbone and action head."""
+        """准备两路输入，并将张量移到模型所在设备。"""
 
-        # NOTE -- currently the eval code doesn't use collator, so we need to add it here
-        # this should ideally be fixed upstream
+        # 兼容尚未组批的图文输入。已由 Gr00tN1d7DataCollator 处理的批次可跳过此分支。
         if "vlm_content" in inputs:
-            # Fix for n_envs > 1: Process all environments' VLM content, not just the first
             vlm_content_list = inputs["vlm_content"]
-            # Ensure vlm_content_list is always a list for consistent processing
             if not isinstance(vlm_content_list, list):
                 vlm_content_list = [vlm_content_list]
 
-            # Process all VLM contents through the collator
+            # 多环境并行时按原顺序处理所有图文样本，原地替换 inputs 中的 vlm_content。
             prep = self.collator([{"vlm_content": vlm} for vlm in vlm_content_list])["inputs"]
             inputs.pop("vlm_content")
             inputs.update(prep)
 
+        # 两侧都先包装完整批次，计算时各取所需字段。骨干网络读取 input_ids、
+        # attention_mask、pixel_values 和 image_grid_thw，动作头读取状态、动作和具身索引等。
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
 
-        # Move to device and dtype
+        # 仅浮点张量跟随模型精度，保留 token 索引、具身索引和布尔掩码的类型。
         def to_device_with_dtype(x):
             if torch.is_floating_point(x):
                 return x.to(self.device, dtype=self.dtype)
@@ -686,31 +656,19 @@ class Gr00tN1d7(PreTrainedModel):
         return backbone_inputs, action_inputs
 
     def forward(self, inputs: dict) -> BatchFeature:
-        """
-        Forward pass through the complete model.
-
-        Args:
-            inputs: Dictionary containing:
-                - Action inputs (state, action, embodiment_id, etc.)
-
-        Returns:
-            BatchFeature containing loss and other outputs
-        """
-        # Prepare inputs for backbone and action head
+        """训练入口。动作头使用示范动作和 action_mask 计算流匹配损失。"""
         backbone_inputs, action_inputs = self.prepare_input(inputs)
+        # 骨干网络返回图文特征、有效 token 掩码和标识图像 token 的 image_mask。
         backbone_outputs = self.backbone(backbone_inputs)
         action_outputs = self.action_head(backbone_outputs, action_inputs)
 
         return action_outputs
 
     def get_action(self, inputs: dict, options: dict[str, Any] | None = None) -> BatchFeature:
-        """
-        Generate actions using the complete model.
-        """
-        # Prepare inputs for backbone and action head
+        """推理入口。常规推理只需观测和具身信息，开启严格动作掩码时还需 action_mask。"""
         backbone_inputs, action_inputs = self.prepare_input(inputs)
 
-        # Forward through backbone
+        # 每次观测只运行一次骨干网络，迭代更新动作的循环在动作头内部。
         backbone_outputs = self.backbone(backbone_inputs)
         action_outputs = self.action_head.get_action(backbone_outputs, action_inputs, options)
 
@@ -725,6 +683,6 @@ class Gr00tN1d7(PreTrainedModel):
         return next(iter(self.parameters())).dtype
 
 
-# Register the model with HuggingFace
+# Hugging Face 加载检查点时，先按 model_type 找到配置类，再按配置类找到模型类。
 AutoConfig.register("Gr00tN1d7", Gr00tN1d7Config)
 AutoModel.register(Gr00tN1d7Config, Gr00tN1d7)

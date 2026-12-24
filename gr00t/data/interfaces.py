@@ -25,13 +25,11 @@ from gr00t.data.types import EmbodimentTag, ModalityConfig
 class BaseProcessor(ProcessorMixin):
     def __call__(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """
-        Process a list of messages and return a dictionary of model inputs.
-
+        数据预处理器基类
         Args:
-            messages (list[dict[str, Any]]): List of messages to process.
-
+            messages (list[dict[str, Any]]): 输入消息列表，每条消息包含类型和内容
         Returns:
-            dict[str, Any]: Dictionary of model inputs.
+            dict[str, Any]: 处理后的模型输入字典，包含各模态数据和掩码
 
         Example:
         >>> processor = BaseProcessor()
@@ -55,55 +53,58 @@ class BaseProcessor(ProcessorMixin):
         embodiment_tag: EmbodimentTag,
         state: dict[str, np.ndarray] | None = None,
     ) -> dict[str, np.ndarray]:
-        """Decode the action from the model output."""
+        """将模型预测结果还原为实际动作"""
         raise NotImplementedError("Subclasses must implement decode_action")
 
     @property
     def collator(self):
+        """获取数据组装器"""
         raise NotImplementedError("Subclasses must implement collator")
 
     @abstractmethod
     def set_statistics(self, statistics: dict[str, Any], override: bool = False) -> None:
-        """Set normalization statistics."""
+        """设置状态和动作的归一化统计量"""
         pass
 
     def train(self):
+        """切换到训练模式"""
         self.training = True
 
     def eval(self):
+        """切换到推理模式"""
         self.training = False
 
     def get_modality_configs(self) -> dict[str, dict[str, ModalityConfig]]:
-        """Get the modality configurations.
-
+        """
+        获取各个工位的模态配置
         Returns:
-            dict[str, dict[str, ModalityConfig]]: The modality configurations, where
-                modality_configs[embodiment_tag][modality] = ModalityConfig
+            dict[str, dict[str, ModalityConfig]]: 工位标识到模态配置的映射字典
         """
         return getattr(self, "modality_configs")
 
 
 class ShardedDataset(ABC):
+    """分片数据集的抽象基类。"""
     def __init__(self, dataset_path):
         self.dataset_path = dataset_path
 
     @abstractmethod
     def __len__(self) -> int:
-        """Return the number of shards."""
+        """返回分片数量"""
         pass
 
     @abstractmethod
     def get_shard_length(self, idx: int) -> int:
-        """Get the length of the shard at index idx."""
+        """获取指定分片中的样本数量"""
         pass
 
     @abstractmethod
     def get_shard(self, idx: int) -> list:
-        """Get the shard at index idx."""
+        """加载指定分片的全部训练样本"""
         pass
 
     def get_shard_splits(self, idx: int) -> list:
-        """Independently loadable pieces of shard ``idx``.
+        """获取分片中可独立加载的子集
 
         Applying ``process_split_item`` to every item of ``load_split(split)`` over these
         splits, in order, must give the samples of ``get_shard(idx)``. Streaming loaders
@@ -113,18 +114,19 @@ class ShardedDataset(ABC):
         return [idx]
 
     def load_split(self, split) -> list:
-        """Load one split returned by ``get_shard_splits``; may run on any thread."""
+        """加载一个子集的数据"""
         return self.get_shard(split)
 
     def process_split_item(self, item):
-        """Turn one ``load_split`` item into a sample; called from one thread at a time."""
+        """将子集中的单条数据处理为训练样本"""
         return item
 
     def set_processor(self, processor: BaseProcessor):
+        """绑定数据预处理器"""
         self.processor = processor
 
     def get_dataset_statistics(self) -> dict[str, Any]:
-        """Get the dataset statistics. This is only required for dataloaders for robtics datasets."""
+        """获取数据集统计量"""
         raise NotImplementedError()
 
 

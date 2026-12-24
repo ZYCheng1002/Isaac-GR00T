@@ -48,7 +48,7 @@ dependencies = [
     # triton is needed on aarch64 (GB200) but ships with torch on x86_64
     "triton==3.5.0; sys_platform == 'linux' and platform_machine == 'aarch64'",
     # flash-attn wheels are sourced from `[tool.uv.sources]` below (official cp312 wheels for x86_64 and aarch64).
-    "flash-attn==2.8.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    # "flash-attn==2.8.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "onnx>=1.20.0",
     "onnxscript",
     # cu12 wheels only exist for x86_64; Blackwell / aarch64 requires cu13.

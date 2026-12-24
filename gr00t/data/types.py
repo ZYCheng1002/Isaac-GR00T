@@ -13,6 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""
+VLA 数据类型与数据结构定义。
+
+1. 定义消息类型、动作表示方式、动作类型及数据格式。
+2. 定义单个训练样本的数据结构 VLAStepData。
+3. 定义动作配置 ActionConfig 和模态采样配置 ModalityConfig。
+4. 为数据加载、数据预处理及模型推理提供统一的数据结构。
+"""
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -23,81 +32,82 @@ from gr00t.data.embodiment_tags import EmbodimentTag
 
 
 class MessageType(Enum):
-    START_OF_EPISODE = "start_of_episode"
-    END_OF_EPISODE = "end_of_episode"
-    EPISODE_STEP = "episode_step"
-    IMAGE = "image"
-    TEXT = "text"
+    # 消息类型枚举，定义了数据流中的不同消息类型
+    START_OF_EPISODE = "start_of_episode"  # 轨迹开始
+    END_OF_EPISODE = "end_of_episode"      # 轨迹结束
+    EPISODE_STEP = "episode_step"          # 一个时间步的样本
+    IMAGE = "image"                        # 图像消息
+    TEXT = "text"                          # 文本消息
 
 
 class ActionRepresentation(Enum):
-    RELATIVE = "relative"
-    DELTA = "delta"
-    ABSOLUTE = "absolute"
+    # 动作表示方式枚举，定义了动作的不同表示形式
+    RELATIVE = "relative"       # 相对表示，动作是相对于当前状态的变化
+    DELTA = "delta"             # 增量表示，动作是状态的增量变化
+    ABSOLUTE = "absolute"       # 绝对表示，动作是状态的绝对值
 
 
 class ActionType(Enum):
-    EEF = "eef"
-    NON_EEF = "non_eef"
+    # 动作类型枚举，定义了动作的不同类型
+    EEF = "eef"          # 末端执行器位姿
+    NON_EEF = "non_eef"  # 关节角度、夹爪等
 
 
 class ActionFormat(Enum):
-    DEFAULT = "default"
-    XYZ_ROT6D = "xyz+rot6d"
-    XYZ_ROTVEC = "xyz+rotvec"
+    # 动作格式枚举，定义了动作的不同格式
+    DEFAULT = "default"         # 默认动作格式
+    XYZ_ROT6D = "xyz+rot6d"     # 6D旋转表示，动作包含位置和6D旋转向量
+    XYZ_ROTVEC = "xyz+rotvec"   # 旋转向量表示，动作包含位置和旋转向量
 
 
 @dataclass
 class VLAStepData:
     """
-    Represents a single step of VLA (Vision-Language-Action) data.
+    单个训练样本的数据结构
 
     This is the core data structure returned by datasets, containing raw observation
     and action data that will be processed by the SequenceVLAProcessor.
     """
 
     # Core data
-    images: dict[str, list[np.ndarray]]  # view_name -> list[np.ndarray] (for temporal stacking)
+    images: dict[str, list[np.ndarray]]                 # 多视角图像 view_name -> list[np.ndarray]
     states: dict[
         str, np.ndarray
-    ]  # state_name -> np.ndarray (dim,) for single step or (horizon, dim) for trajectory
-    actions: dict[str, np.ndarray]  # action_name -> np.ndarray (horizon, dim) for action chunk
-    masks: dict[str, list[np.ndarray]] | None = None  # view_name -> list[np.ndarray] (H, W)
-    text: str | None = None  # Optional task description or instruction
+    ]                                                   # 机器人状态 state_name -> np.ndarray (dim,) 
+    actions: dict[str, np.ndarray]                      # 未来动作序列 action_name -> np.ndarray (horizon, dim) 
+    masks: dict[str, list[np.ndarray]] | None = None    # 图像掩码 view_name -> list[np.ndarray] (H, W)
+    text: str | None = None                             # 任务指令 Optional task description or instruction
     embodiment: EmbodimentTag = (
         EmbodimentTag.NEW_EMBODIMENT
-    )  # Optional embodiment tag for cross-embodiment training
-    is_demonstration: bool = False  # Whether the step is a demonstration. If True, no loss should be computed for this step.
+    )                                                   # 具身类型标识
+    is_demonstration: bool = False                      # 示范样本标记 If True, no loss should be computed for this step.
 
-    # Flexible metadata that can be extended by users
+    # 额外元数据
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class ActionConfig:
-    rep: ActionRepresentation
-    type: ActionType
-    format: ActionFormat
-    state_key: str | None = None
+    rep: ActionRepresentation       # 动作表示方式
+    type: ActionType                # 动作物理类型
+    format: ActionFormat            # 动作数据格式
+    state_key: str | None = None    # 相对动作对应的参考状态
 
 
 @dataclass
 class ModalityConfig:
-    """Configuration for a modality defining how data should be sampled and loaded.
-
-    This class specifies which indices to sample relative to a base index and which
-    keys to load for a particular modality (e.g., video, state, action).
+    """
+    模态配置
     """
 
-    delta_indices: list[int]
-    """Delta indices to sample relative to the current index. The returned data will correspond to the original data at a sampled base index + delta indices."""
-    modality_keys: list[str]
-    """The keys to load for the modality in the dataset."""
-    sin_cos_embedding_keys: list[str] | None = None
-    """Optional list of keys to apply sin/cos encoding. If None or empty, use min/max normalization for all keys."""
-    mean_std_embedding_keys: list[str] | None = None
-    """Optional list of keys to apply mean/std normalization. If None or empty, use min/max normalization for all keys."""
-    action_configs: list[ActionConfig] | None = None
+    delta_indices: list[int]                            # 相对于当前时刻的采样索引
+    modality_keys: list[str]                            # 需要读取的数据字段
+    sin_cos_embedding_keys: list[str] | None = None     # 使用正余弦编码的状态字段
+    mean_std_embedding_keys: list[str] | None = None    # 使用均值和标准差进行归一化的字段
+    # 默认使用 Min-Max 归一化，映射至 [-1, 1]
+    # use_percentiles=True  时使用 q01/q99 作为上下界
+    # use_percentiles=False 时使用 min/max 作为上下界
+    action_configs: list[ActionConfig] | None = None    # 每个动作字段对应的动作配置
 
     def __post_init__(self):
         """Validate fields and set default values."""

@@ -30,93 +30,43 @@ class FinetuneConfig:
     """
 
     # --- Data and Model Paths ---
+    # 预训练模型路径，支持 Hugging Face 模型 ID 或本地 checkpoint 目录
     base_model_path: str
-    """Path to the pretrained base model checkpoint (e.g., Hugging Face model hub or local directory)."""
-
+    # 数据集根目录，支持多个数据集路径，Linux 下使用冒号分隔
     dataset_path: str
-    """Path to one dataset root, or an os.pathsep-separated list of dataset roots."""
-
+    # 机器人或工位标识，用于匹配模态配置和对应的投影层，不区分大小写
     embodiment_tag: str
-    """Embodiment tag (name or value, case-insensitive). See EmbodimentTag for known tags."""
-
+    # 自定义模态配置 Python 文件路径，None 表示使用内置注册的模态配置
     modality_config_path: str | None = None
-    """
-    Path to a Python file defining the modality configuration for the given embodiment. 
-    If None, use the pre-registered modality config in `gr00t/configs/data/embodiment_configs.py`. 
-    """
 
     # --- Model Tuning Flags ---
+    # 是否微调 Cosmos 的语言模型，默认冻结
     tune_llm: bool = False
-    """If True, fine-tune the language model (LLM) backbone during training."""
-
+    # 是否微调 Cosmos 的视觉编码器，默认冻结
     tune_visual: bool = False
-    """If True, fine-tune the visual encoder (e.g., ViT or CNN backbone)."""
-
+    # 是否微调状态编码器、动作编码器、动作解码器及位置编码器，默认微调
     tune_projector: bool = True
-    """If True, fine-tune the multimodal projector layers that map vision/language features to a shared space."""
-
+    # 是否微调动作生成网络 DiT，默认微调
     tune_diffusion_model: bool = True
-    """If True, fine-tune the diffusion-based action decoder (if present in the model)."""
-
+    # 训练时随机丢弃状态信息的概率，降低模型对自身状态的依赖
     state_dropout_prob: float = 0.2
-    """
-    Dropout probability applied to state inputs for regularization during training.
-    """
-
+    # 严格屏蔽视觉语言序列的 Padding Token
     strict_vl_padding_mask: bool | None = None
-    """
-    If True, keep left-padded VL tokens out of the action head. None keeps the value of
-    the checkpoint being fine-tuned, which is off for released checkpoints.
-    """
-
+    # 严格屏蔽动作序列的 Padding Token
     strict_action_padding_mask: bool | None = None
-    """
-    If True, keep padded action dimensions and horizon tokens out of the action encoder and
-    the DiT self-attention. None keeps the value of the checkpoint being fine-tuned, which is
-    off for released checkpoints, since they were trained with that padding visible; enable
-    it for runs whose checkpoints will also be served with it on.
-    Such checkpoints have to be served with the PyTorch action head: the TensorRT paths refuse
-    them because the engines cannot reproduce the masking.
-    """
 
     # --- Data Augmentation ---
+    # 随机旋转角度范围 ±angle（度），None 继承预训练配置
     random_rotation_angle: int | None = None
-    """Maximum rotation angle (in degrees) for random rotation augmentation of input images."""
-
+    # 随机调整亮度、对比度、饱和度和色调，None 继承预训练配置
     color_jitter_params: dict[str, float] | None = None
-    """
-    Parameters for color jitter augmentation on images.
-
-    Expected keys include:
-      - "brightness": float
-      - "contrast": float
-      - "saturation": float
-      - "hue": float
-    Example: {"brightness": 0.4, "contrast": 0.4, "saturation": 0.4, "hue": 0.1}
-
-    If None, applying the default color jitter augmentation from the pretrained model.
-    """
-
+    # 使用 1% 和 99% 分位数作为归一化上下界，False 使用实际最小值和最大值
     use_percentiles: bool = True
-    """
-    If True, use q01/q99 percentile statistics for state/action min-max normalization.
-    If False, use full min/max statistics.
-    """
-
+    # 保持宽高比缩放后的目标短边长度，单位为像素
     shortest_image_edge: int | None = None
-    """
-    Resize images so the shortest edge has this size before fractional cropping.
-    If set, crop_fraction must also be set and legacy image_crop_size/image_target_size
-    preprocessing is disabled.
-    """
-
+    # 裁剪时宽高各自保留的比例，训练随机裁剪，推理居中裁剪
     crop_fraction: float | None = None
-    """
-    Fraction of the resized image retained by the random/center crop.
-    If set, shortest_image_edge must also be set and legacy image_crop_size/image_target_size
-    preprocessing is disabled.
-    """
-
+    # JSON 格式的额外增强配置，支持基于掩码的背景噪声和区域颜色扰动
     extra_augmentation_config: str | None = None
     """
     JSON string for extra image augmentations (mask-based and others).

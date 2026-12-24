@@ -28,11 +28,9 @@ PoseType = TypeVar("PoseType", bound=Pose)
 
 class ActionChunk(Generic[PoseType]):
     """
-    Abstract base class for robot action chunking.
-
-    This class provides common functionality for different action chunking types
-    including relative and delta action chunking computation with optional reference frames,
-    interpolation, and format conversion.
+    机器人动作分块的抽象基类
+    
+    该类提供了不同动作分块类型的通用功能，包括相对和增量动作分块计算（可选参考帧）、插值以及格式转换。
     """
 
     def __init__(
@@ -41,15 +39,14 @@ class ActionChunk(Generic[PoseType]):
         times: Optional[Union[Sequence[float], NDArray[np.float64]]] = None,
     ):
         """
-        Initialize action chunking from a list of poses.
+        初始化动作分块，包含一系列位姿和对应的时间戳。
 
         Args:
-            poses: Sequence of Pose objects
-            times: Optional sequence of timestamps for each pose. If None, assumes
-                   uniform spacing starting from 0 with step 1.0
+            poses: 位姿序列（Pose 对象）
+            times: 可选的时间戳序列。如果为 None，则假设从 0 开始均匀间隔为 1.0。
 
         Raises:
-            ValueError: If action chunking is empty or times length doesn't match poses
+            ValueError: 如果动作分块为空或时间戳长度与位姿数量不匹配
         """
         if not poses:
             raise ValueError("ActionChunk must contain at least one pose")
@@ -66,33 +63,32 @@ class ActionChunk(Generic[PoseType]):
 
     @property
     def poses(self) -> List[PoseType]:
-        """Get the list of poses"""
+        """获取位姿列表"""
         return self._poses.copy()
 
     @property
     def times(self) -> NDArray[np.float64]:
-        """Get the timestamps"""
+        """获取时间戳"""
         return self._times.copy()
 
     @property
     def num_poses(self) -> int:
-        """Get the number of poses in the action chunking"""
+        """获取位姿数量"""
         return len(self._poses)
 
     def relative_chunking(
         self, reference_frame: Optional[PoseType] = None
     ) -> "ActionChunk[PoseType]":
         """
-        Compute the relative action chunking with respect to a reference frame.
-
-        If reference_frame is None, uses the first pose in the action chunking as reference.
-        All poses are transformed to be relative to the reference frame.
+        计算相对于参考帧的动作分块
+        如果 reference_frame 为 None，则使用动作分块中的第一个位姿作为参考。
+        所有位姿都会被转换为相对于参考帧的位姿。
 
         Args:
-            reference_frame: Optional reference pose. If None, uses first pose.
+            reference_frame: 可选的参考位姿。如果为 None，则使用动作分块中的第一个位姿作为参考。
 
         Returns:
-            A new ActionChunk of the same type where all poses are relative to the reference frame.
+            一个新的 ActionChunk，其中每个位姿都是相对于参考帧的位姿
         """
         if not self._poses:
             return self.__class__([], times=[])
@@ -110,18 +106,14 @@ class ActionChunk(Generic[PoseType]):
 
     def delta_chunking(self, reference_frame: Optional[PoseType] = None) -> "ActionChunk[PoseType]":
         """
-        Compute the delta action chunking where each pose represents the relative
-        transformation from the previous frame.
-
-        If reference_frame is provided, it is treated as the first frame, and the
-        first delta will be from reference_frame to the first pose in the action chunking.
-        Otherwise, the first pose in the delta action chunking will be the identity/zero transformation.
-
+        计算增量动作分块，其中每个位姿表示相对于前一帧的相对变换。
+        如果提供了 reference_frame，则将其视为第一帧，第一帧的增量将是从 reference_frame 到动作分块中的第一帧的变换。
+        
         Args:
-            reference_frame: Optional reference pose to use as the first frame.
+            reference_frame: 可选的参考位姿，用作第一帧。
 
         Returns:
-            A new ActionChunk of the same type where each pose is relative to the previous pose.
+            一个新的 ActionChunk，其中每个位姿都是相对于前一帧的位姿。
         """
         if not self._poses:
             return self.__class__([], times=[])
@@ -142,20 +134,17 @@ class ActionChunk(Generic[PoseType]):
 
     def to_absolute_chunking(self, reference_frame: PoseType) -> "ActionChunk[PoseType]":
         """
-        Convert a relative action chunking to an absolute action chunking by applying
-        the relative poses on top of a reference frame.
-
-        This is the inverse operation of relative_chunking(). Each relative pose
-        is composed with the reference frame to produce absolute poses.
+        将相对动作分块转换为绝对动作分块，通过将每个相对位姿与参考帧组合来生成绝对位姿。
+        这是 relative_chunking() 的逆操作。每个位姿都将与参考帧组合，以生成绝对位姿。
 
         Args:
-            reference_frame: The reference pose to apply the relative action chunking on top of.
+            reference_frame: 参考位姿，用于将相对动作分块转换为绝对动作分块。
 
         Returns:
-            A new ActionChunk of the same type with absolute poses.
+            一个新的 ActionChunk，其中每个位姿都是绝对位姿。
 
         Raises:
-            NotImplementedError: Must be implemented by subclasses
+            NotImplementedError: 如果子类没有实现该方法，则抛出异常
         """
         raise NotImplementedError("Subclasses must implement to_absolute_chunking")
 
@@ -165,40 +154,39 @@ class ActionChunk(Generic[PoseType]):
         times: Optional[NDArray[np.float64]] = None,
     ) -> "ActionChunk":
         """
-        Interpolate the action chunking to generate intermediate poses.
-        Must be implemented by subclasses.
+        插值动作分块以生成中间位姿。
+        使用线性插值（或球面线性插值）来生成指定数量的均匀间隔位姿，或者在给定的时间戳处进行插值。
 
         Args:
-            num_points: Number of evenly-spaced points to generate
-            times: Specific timestamps at which to interpolate
+            num_points: 要生成的均匀间隔点的数量（包括端点）。仅在 times 为 None 时使用。
+            times: 要进行插值的特定时间戳。
 
         Returns:
-            A new ActionChunk with interpolated poses
+            一个新的 ActionChunk，其中包含插值后的位姿。
         """
         raise NotImplementedError("Subclasses must implement interpolate")
 
     def to(self, action_format: ActionFormat) -> NDArray[np.float64]:
         """
-        Convert action chunking to the specified action format.
-        Must be implemented by subclasses.
+        将动作分块转换为所需的格式。
 
         Args:
-            action_format: The desired output format
+            action_format: 所需的输出格式
 
         Returns:
-            Array in the requested format
+            以请求的格式表示的数组
 
         Raises:
-            NotImplementedError: If not implemented by subclass
+            NotImplementedError: 如果子类没有实现该方法，则抛出异常
         """
         raise NotImplementedError("Subclasses must implement to method")
 
     def __len__(self) -> int:
-        """Return the number of poses in the action chunking"""
+        """返回动作分块中的位姿数量"""
         return len(self._poses)
 
     def __getitem__(self, index: int) -> PoseType:
-        """Get a pose by index"""
+        """根据索引获取位姿"""
         return self._poses[index]
 
     def __repr__(self) -> str:
@@ -210,7 +198,7 @@ class ActionChunk(Generic[PoseType]):
 
 class JointActionChunk(ActionChunk[JointPose]):
     """
-    Represents action chunking in joint space as a sequence of joint configurations.
+    表示关节空间的动作分块，包含一系列关节位姿（JointPose）。
 
     Examples:
         # Create a joint action chunking
@@ -417,7 +405,7 @@ class JointActionChunk(ActionChunk[JointPose]):
 
 class EndEffectorActionChunk(ActionChunk[EndEffectorPose]):
     """
-    Represents action chunking in Cartesian space as a sequence of end-effector poses.
+    表示笛卡尔空间中的动作分块，包含一系列末端执行器位姿。
 
     Examples:
         # Create an end-effector action chunking

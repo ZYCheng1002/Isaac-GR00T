@@ -13,6 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""
+GR00T N1.7 的多模态预处理与动作解码。
+
+数据集和 Gr00tPolicy 都用 Gr00tN1d7Processor.__call__ 处理单条 VLAStepData，
+再由 Gr00tN1d7DataCollator 把多条样本组装成模型输入。
+推理时，Gr00tPolicy 还会把模型预测和原始状态交给 decode_action，恢复各组动作。
+"""
+
 from copy import deepcopy
 import json
 import logging
@@ -50,45 +58,36 @@ try:
 except ImportError:
     Qwen3VLProcessor = None
 
-# Suppress protobuf deprecation warnings
+# 忽略 protobuf 的弃用警告。
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="google.protobuf")
 
 logger = logging.getLogger(__name__)
 
-### Projector-index assignments, declared as ``{projector_index: {tags}}``.
-#
-# This grouped form is the source of truth: a tag only shares a projector with
-# another tag if it is deliberately placed inside that index's set, so an
-# accidental collision can't slip in unnoticed. Multiple tags share an index
-# only when they describe the *same physical embodiment*. To add a brand-new
-# embodiment, give it an unused index; to add a data-source/subtask variant of
-# an existing one, add its tag to that group.
-#
-# ``EMBODIMENT_TAG_TO_PROJECTOR_INDEX`` below is derived from this and is the
-# public, tag-keyed lookup used everywhere else.
+# 具身标签（embodiment_tag）用于查模态配置和统计量，整数 embodiment_id 则让
+# 动作头选择对应的状态编码器、动作编码器和解码器参数。同组标签共享这套投影参数。
+# 新机器人应使用空闲索引，同一机器人的数据源或子任务变体可加入已有分组。
+# 下方据此生成反向索引 EMBODIMENT_TAG_TO_PROJECTOR_INDEX。
 _PROJECTOR_INDEX_GROUPS: dict[int, set[str]] = {
     0: {"simpler_env_google"},
     1: {"simpler_env_widowx"},
     2: {"libero_sim"},
-    # Finetune placeholder projector; sim-eval robocasa tags piggyback on
-    # `new_embodiment`.
+    # 微调预留的投影层，RoboCasa 仿真评测也复用这一组。
     10: {"new_embodiment", "robocasa_panda_omron", "robocasa_gr1_tabletop"},
     11: {"unitree_g1_sonic"},
     24: {"oxe_droid_relative_eef_relative_joint"},
-    # Same G1 embodiment either side of the pretrain/posttrain boundary
-    # (`real_g1_*` is pretrain, `unitree_g1_full_body_*` is posttrain).
+    # 同一台 G1 在预训练和后训练阶段使用不同的标签。
     25: {
         "real_g1_relative_eef_relative_joints",
         "unitree_g1_full_body_with_waist_height_nav_cmd",
     },
-    # One R1 Pro Sharpa robot, four data-source variants.
+    # 同一款 R1 Pro Sharpa 的四种数据来源。
     26: {
         "real_r1_pro_sharpa_relative_eef",
         "real_r1_pro_sharpa_relative_eef_human",
         "real_r1_pro_sharpa_relative_eef_maxinsights",
         "real_r1_pro_sharpa_relative_eef_mecka",
     },
-    # xdof base + subtask refinement.
+    # XDOF 的基础任务和细分子任务。
     27: {
         "xdof_relative_eef_relative_joint",
         "xdof_relative_eef_relative_joint_subtask",
@@ -97,11 +96,7 @@ _PROJECTOR_INDEX_GROUPS: dict[int, set[str]] = {
 
 
 def _build_tag_to_projector_index(groups: dict[int, set[str]]) -> dict[str, int]:
-    """Flatten ``{index: {tags}}`` into ``{tag: index}``.
-
-    Guards against a tag accidentally appearing in two groups, which would
-    otherwise be silently resolved by insertion order into a single mapping.
-    """
+    """将 {索引: 标签集合} 展开为 {标签: 索引}，检查跨组重名以防索引被静默覆盖。"""
     mapping: dict[str, int] = {}
     for index, tags in groups.items():
         for tag in tags:
@@ -121,6 +116,7 @@ EMBODIMENT_TAG_TO_PROJECTOR_INDEX: dict[str, int] = _build_tag_to_projector_inde
 
 
 def build_processor(model_name: str, transformers_loading_kwargs: dict) -> Qwen3VLProcessor:
+    """加载视觉语言模型（VLM）的图文处理器，负责对话模板、分词和图像编码前的处理。"""
     if Qwen3VLProcessor is None:
         raise ImportError(
             "Qwen3VLProcessor is not available. "
@@ -130,12 +126,10 @@ def build_processor(model_name: str, transformers_loading_kwargs: dict) -> Qwen3
 
 
 def validate_action_horizons(modality_configs, max_action_horizon: int) -> None:
-    """Fail at processor construction if any configured embodiment's action horizon
-    (the number of action ``delta_indices``) exceeds ``max_action_horizon``.
+    """在初始化时检查各具身的动作步数，避免到第一次前向计算才发现超出模型容量。
 
-    ``max_action_horizon`` is set from the model's ``action_horizon``; without this
-    check a horizon/model mismatch (e.g. a 50-step embodiment on a 40-step model)
-    surfaces only deep in the first forward, after the model and dataset are built.
+    max_action_horizon 来自模型的 action_horizon。动作步数取采样索引的个数，
+    例如 delta_indices=[0, 2, 4] 只采样 3 步。
     """
     offenders: dict[str, int] = {}
     for tag, config in modality_configs.items():
@@ -156,6 +150,7 @@ def validate_action_horizons(modality_configs, max_action_horizon: int) -> None:
         )
 
 
+# 数据组装器，将多个经过预处理的样本组装成一个 Batch，供模型训练和推理使用。
 class Gr00tN1d7DataCollator:
     def __init__(
         self,
@@ -163,21 +158,25 @@ class Gr00tN1d7DataCollator:
         model_type: str = "qwen",
         transformers_loading_kwargs: dict = {},
     ):
-        ### We need to use the same processor for padding input ids and concat
+        # 与单样本阶段使用相同的 VLM 配置，确保图像占位符和分词器匹配。
         self.processor = build_processor(model_name, transformers_loading_kwargs)
-        # Set padding side to 'left' for Flash Attention compatibility
+        # 文本序列左侧补齐，兼容 Flash Attention。
         self.processor.tokenizer.padding_side = "left"
         self.model_type = model_type
         self.model_name = model_name
 
     def __call__(self, features: list[Dict[str, Any]]) -> BatchFeature:
+        """
+        将 B 条样本组装为 {"inputs": batch}，供模型的 forward 或 get_action 使用。
+        """
         batch = {}
         keys = list(set().union(*(elem.keys() for elem in features)))
 
         for key in keys:
             values = [elem[key] for elem in features if key in elem]
             if key == "vlm_content":
-                # Handle vlm_content specially - extract text and images
+                # 每条样本有一段文本和多张图。按样本顺序展开所有图片，使它们与
+                # 文本中的图像占位符逐一对应，再由 Qwen 按批分词并补齐序列。
                 text_list = []
                 image_inputs = []
                 for v in values:
@@ -201,9 +200,10 @@ class Gr00tN1d7DataCollator:
                 "attention_mask",
                 "input_ids",
             ):
+                # 这些字段由上面的图文处理器统一生成，单条样本应传 vlm_content。
                 raise Exception("Not implemented")
             else:
-                # state, state_mask, action and action_mask - stack to form batch dimension
+                # 给数值字段增加批次维，例如 state 从 (T_state, D) 变为 (B, T_state, D)。
                 batch[key] = torch.from_numpy(np.stack(values))
         return BatchFeature(data={"inputs": batch})
 
@@ -212,6 +212,8 @@ class Gr00tN1d7DataCollator:
 
 
 class Gr00tN1d7Processor(BaseProcessor):
+    """按具身配置处理图像、指令、状态和动作，并将预测动作还原到原始单位。"""
+
     data_collator_class = Gr00tN1d7DataCollator
 
     def __init__(
@@ -239,16 +241,16 @@ class Gr00tN1d7Processor(BaseProcessor):
         use_relative_action: bool = False,
         embodiment_id_mapping: dict[str, int] | None = None,
         transformers_loading_kwargs: dict = {"trust_remote_code": True},
-        # State augmentation
+        # 状态增强
         exclude_state: bool = False,
         state_dropout_prob: float = 0.0,
-        # Normalization
+        # 归一化和图像缩放
         use_mean_std: bool = False,
         letter_box_transform: bool = False,
     ):
         self.modality_configs = parse_modality_configs(modality_configs)
 
-        # Initialize StateActionProcessor for state/action normalization
+        # StateActionProcessor 负责各字段的数值变换，本类负责按配置顺序拼接、补齐和拆分。
         self.state_action_processor = StateActionProcessor(
             modality_configs=modality_configs,
             statistics=statistics,
@@ -258,7 +260,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             use_relative_action=use_relative_action,
         )
 
-        # Save state action processor settings
+        # 保存预处理配置。具体哪些字段用均值和标准差归一化由 mean_std_embedding_keys 指定。
         self.use_percentiles = use_percentiles
         self.use_mean_std = use_mean_std
         self.clip_outliers = clip_outliers
@@ -266,43 +268,44 @@ class Gr00tN1d7Processor(BaseProcessor):
         self.use_relative_action = use_relative_action
         self.extra_augmentation_config = extra_augmentation_config
 
-        # State augmentation settings
+        # 状态增强
         self.exclude_state = exclude_state
         self.state_dropout_prob = state_dropout_prob
 
         self.letter_box_transform = letter_box_transform
 
-        # Save VLM settings
+        # 图文处理配置
         self.formalize_language = formalize_language
         self.model_name = model_name
         self.model_type = model_type
 
+        # 不同机器人共用同一模型。前两项限制每步的特征宽度，第三项限制动作序列的步数。
         self.max_state_dim = max_state_dim
         self.max_action_dim = max_action_dim
         self.max_action_horizon = max_action_horizon
         self.strict_action_padding_mask = bool(strict_action_padding_mask)
         validate_action_horizons(self.modality_configs, self.max_action_horizon)
 
-        # Save image processing settings
+        # 图像预处理与图文模板
         self.image_crop_size = image_crop_size
         self.image_target_size = image_target_size
         self.random_rotation_angle = random_rotation_angle
         self.color_jitter_params = color_jitter_params
         self.processor = build_processor(model_name, transformers_loading_kwargs)
-        # Set padding side to 'left' for Flash Attention compatibility
+        # 与 collator 保持相同的文本补齐方向。
         self.processor.tokenizer.padding_side = "left"
         self.embodiment_id_mapping = embodiment_id_mapping or EMBODIMENT_TAG_TO_PROJECTOR_INDEX
-        # Merge any missing pre-trained embodiment tags into the custom mapping
+        # 优先保留自定义映射，再补上缺失的预训练标签。
         for k, v in EMBODIMENT_TAG_TO_PROJECTOR_INDEX.items():
             if k not in self.embodiment_id_mapping:
                 self.embodiment_id_mapping[k] = v
         self.shortest_image_edge = shortest_image_edge
         self.crop_fraction = crop_fraction
 
-        # Statistics cache (mirrors state_action_processor.statistics for serialization)
+        # 这里缓存 set_statistics 收到的统计量。实际归一化和存盘使用子处理器中的统计量。
         self.statistics: dict[str, dict[str, dict[str, dict[str, list[float]]]]] = {}
 
-        # Choose between torchvision and albumentations transforms
+        # 两种图像处理后端都分别构建训练和评估变换。
         self.use_albumentations = use_albumentations
         if use_albumentations:
             self.train_image_transform, self.eval_image_transform = (
@@ -349,19 +352,15 @@ class Gr00tN1d7Processor(BaseProcessor):
         statistics: dict[str, dict[str, dict[str, dict[str, list[float]]]]],
         override: bool = False,
     ) -> None:
-        """Set dataset statistics for normalization."""
+        """
+        按具身更新归一化统计量。已有标签默认保留原统计量，override=True 时替换。"""
         for key in statistics:
             if key not in self.statistics or override:
                 if override:
                     logger.info("Overriding statistics for embodiment %r", key)
                 self.statistics[key] = deepcopy(statistics[key])
             else:
-                # Surfaced as a warning (not print) because callers running with
-                # override_pretraining_statistics=False on a mixture dataset will
-                # otherwise silently keep the pre-existing pretraining stats and
-                # discard newly-merged per-dataset stats — training proceeds with
-                # the wrong mean/std and only an easy-to-miss stdout line records
-                # the drop.
+                # 混合数据集若沿用预训练统计量，会丢弃新合并的统计量，需提示分布不匹配的风险。
                 logger.warning(
                     "Statistics for embodiment %r already present; new stats "
                     "DISCARDED (override=False). If the new data differs from "
@@ -374,7 +373,7 @@ class Gr00tN1d7Processor(BaseProcessor):
 
         self.state_action_processor.set_statistics(statistics, override=override)
 
-        # Compute action dimensions for convenience
+        # 每个具身的实际动作宽度等于各动作组的维数之和，一个组可以占多列。
         self.action_dim = {}
         for embodiment_tag in self.state_action_processor.statistics:
             self.action_dim[embodiment_tag] = self.state_action_processor.get_action_dim(
@@ -387,8 +386,14 @@ class Gr00tN1d7Processor(BaseProcessor):
         embodiment_tag: EmbodimentTag,
         state: dict[str, np.ndarray] | None = None,
     ):
-        """Undo action normalization and convert relative actions to absolute."""
-        # Split concatenated action into joint groups
+        """
+        将模型预测 (..., max_action_horizon, max_action_dim) 还原为分组动作。
+
+        Gr00tPolicy 传入的 state 和返回的动作字典都直接使用组名，如 "gripper"。
+        解码相对动作时，state 需要保留归一化前的观测值。
+        """
+        # 与 __call__ 的拼接顺序一致。按配置截取有效时间步，再按各组宽度切列，
+        # 因而会跳过末尾的填充行和填充列。省略号保留可能存在的批次维。
         out_dict = {}
         start_idx = 0
         joint_groups = self.modality_configs[embodiment_tag.value]["action"].modality_keys
@@ -400,7 +405,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             out_dict[key] = action[..., :action_horizon, start_idx : start_idx + joint_dim]
             start_idx += joint_dim
 
-        # Use StateActionProcessor to unnormalize and convert to absolute
+        # 先反归一化，再用对应的原始状态将相对动作还原为绝对动作。
         return self.state_action_processor.unapply_action(
             out_dict, embodiment_tag.value, state=state
         )
@@ -412,16 +417,11 @@ class Gr00tN1d7Processor(BaseProcessor):
         state: dict[str, np.ndarray] | None = None,
         prev_action: dict[str, np.ndarray] | None = None,
     ) -> dict[str, np.ndarray]:
-        """Undo action normalization and convert relative→absolute.
+        """
+        为使用带前缀字段名的接口解码动作，数值处理与 decode_action 一致。
 
-        Args:
-            action: Normalized action array of shape (..., action_horizon, action_dim)
-            embodiment_tag: Embodiment tag
-            state: State observations with "state." prefixed keys (for relative actions)
-            prev_action: Unused (kept for API compatibility)
-
-        Returns:
-            Dict mapping "action.<key>" to unnormalized (absolute) action arrays.
+        state 接收 "state.<组名>" 对应的原始观测，返回值使用 "action.<组名>"。
+        prev_action 仅用于兼容已有接口。
         """
         out_dict = {}
         start_idx = 0
@@ -434,7 +434,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             out_dict[key] = action[..., :action_horizon, start_idx : start_idx + joint_dim]
             start_idx += joint_dim
 
-        # Strip "state." prefix for StateActionProcessor
+        # StateActionProcessor 按组名查找参考状态，先去掉前缀。
         stripped_state = None
         if state is not None:
             stripped_state = {k.replace("state.", ""): v for k, v in state.items()}
@@ -445,10 +445,10 @@ class Gr00tN1d7Processor(BaseProcessor):
         return {f"action.{key}": value for key, value in result.items()}
 
     def validate_strict_action_padding_mask(self, model_config) -> None:
-        """Raise unless the model consumes the strict mask exactly when this processor emits it.
+        """
+        检查模型与处理器是否同时启用严格的动作填充掩码。
 
-        One direction is silent: with the model opted out, the processor still builds and
-        ships the mask and the model discards it, so padded actions leak with no error.
+        若只有处理器启用，模型会忽略推理时传入的掩码，填充位置也会参与去噪。
         """
         if model_config.strict_action_padding_mask != self.strict_action_padding_mask:
             raise RuntimeError(
@@ -458,13 +458,11 @@ class Gr00tN1d7Processor(BaseProcessor):
             )
 
     def _build_action_mask(self, embodiment_tag: EmbodimentTag) -> torch.Tensor:
-        """Mask over the padded action tensor, shape (max_action_horizon, max_action_dim).
+        """
+        推理时没有动作标签，按配置构造 (max_action_horizon, max_action_dim) 掩码。
 
-        Ones cover the embodiment's own horizon and action dimensions; everything else is
-        padding excluded by the strict action-padding mode. This config-derived mask is for
-        inference, where no target action is available. Training intentionally derives its
-        mask extent from the actual normalized action tensor so a future short chunk cannot
-        mark zero-padded targets as valid.
+        有效步数取 len(delta_indices)，有效宽度取各动作组的总维数。
+        有动作标签时，__call__ 按样本实际形状构造掩码，以免短序列的填充行被当作监督目标。
         """
         action_config = self.modality_configs[embodiment_tag.value]["action"]
         action_horizon = len(action_config.delta_indices)
@@ -484,21 +482,16 @@ class Gr00tN1d7Processor(BaseProcessor):
         return action_mask
 
     def process_observation(self, observation: dict[str, Any], embodiment_tag: EmbodimentTag):
-        """Process batched observation tensors for inference.
+        """直接处理同一具身的一批观测，适用于使用扁平键名的推理接口。
 
-        Args:
-            observation: Dict with keys like "video.<view>", "state.<key>", "<language_key>"
-                Video values expected as numpy arrays of shape (B, T, H, W, C).
-            embodiment_tag: Embodiment tag identifying the robot configuration.
-
-        Returns:
-            BatchFeature with tokenized VLM inputs, state, and embodiment_id. ``action_mask``
-            is included when strict action-padding masking is enabled.
+        输入包含 "video.<视角>"、"state.<组名>" 和配置中的语言字段。每个视角的
+        图像形状为 (B, T, H, W, C)。这里直接完成图文编码，返回的 BatchFeature
+        包含图文张量、state、embodiment_id 及严格模式下的 action_mask，无外层 "inputs"。
         """
         modality_config = self.modality_configs[embodiment_tag.value]
         transformed_observation = {}
 
-        # Normalize states
+        # 取出各组状态，在最后一维拼接并补齐，保留前面的批次维和可能的时间维。
         state_keys = modality_config["state"].modality_keys
         state_data = {key: observation[f"state.{key}"] for key in state_keys}
         exclude_state = self.exclude_state or getattr(
@@ -526,7 +519,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         normalized_states = torch.cat([normalized_states, torch.zeros(padding_shape)], dim=-1)
         transformed_observation["state"] = normalized_states
 
-        # Process images: observation values are (B, T, H, W, C) numpy arrays
+        # 在时间维之后插入视角维 V，展开后图片顺序与 _get_vlm_inputs 一致。
         image_keys = modality_config["video"].modality_keys
         images_dict = {view: torch.from_numpy(observation[f"video.{view}"]) for view in image_keys}
         images = torch.stack(
@@ -545,7 +538,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 B, T * V, img_C_new, img_H_new, img_W_new
             ).numpy()
         else:
-            # Rearrange (B, T, V, H, W, C) → (B, T*V, C, H, W) for torchvision
+            # torchvision 要求通道在高宽之前，(B, T, V, H, W, C) → (B, T*V, C, H, W)。
             images_perm = images.permute(0, 1, 2, 5, 3, 4).reshape(B, T * V, img_C, img_H, img_W)
             transformed_images = self.eval_image_transform(images_perm).numpy()
 
@@ -578,15 +571,13 @@ class Gr00tN1d7Processor(BaseProcessor):
         return BatchFeature(transformed_observation)
 
     def _apply_vlm_processing(self, images: np.ndarray, language: str) -> BatchFeature:
-        """
-        Args:
-            batch:
-                video: [T, C, H, W]
-        Returns: vlm_content format for collation
+        """把一条样本的多帧多视角图像 (T*V, C, H, W) 和任务指令组织为一条用户消息。
+
+        vlm_content 同时保留含图像占位符的模板文本和按相同顺序排列的图像。
         """
         frames = [torch.as_tensor(v) for v in images]
 
-        # Create conversation with images and text
+        # 每张图占一个位置，任务指令放在所有图片之后。
         conversation = [
             {
                 "role": "user",
@@ -597,12 +588,11 @@ class Gr00tN1d7Processor(BaseProcessor):
             }
         ]
 
-        # Apply chat template but don't process yet - let collator handle it
+        # 这里只套用对话模板，等整批文本长度已知后再统一分词、补齐。
         text = self.processor.apply_chat_template(
             conversation, tokenize=False, add_generation_prompt=False
         )
 
-        # Return vlm_content format for collation
         return {
             "vlm_content": {
                 "text": text,
@@ -615,28 +605,39 @@ class Gr00tN1d7Processor(BaseProcessor):
         self,
         messages: list[dict[str, Any]],
     ):
+        """
+        处理一条样本，返回尚未添加批次维的模型输入。
+
+        messages[0]["content"] 是 VLAStepData。一个采样时刻可以包含多帧观测和
+        一段未来动作，状态、图像、动作各自的采样时刻由对应模态的 delta_indices 决定。
+
+        输出包含 state、vlm_content、embodiment_id。训练时还包含 action 和
+        action_mask。推理时可传入空的 actions，此时只有严格模式会生成 action_mask。
+        """
         assert len(messages) == 1
         content = messages[0]["content"]
         embodiment_tag = content.embodiment
         action_data = content.actions
         state_data = content.states
 
-        # Use StateActionProcessor to handle relative conversion and normalization
+        # 1. 按组处理状态和动作。开启 use_relative_action 后，标为 RELATIVE 的动作组
+        #    以对应原始状态的最后一帧为整段动作的共同参考，转成相对动作后再归一化。
         norm_state_dict, normalized_actions = self.state_action_processor.apply(
             state=state_data,
             action=action_data,
             embodiment_tag=embodiment_tag.value,
         )
 
+        # 2. 把各组动作拼成二维矩阵。行表示时间步，列表示该步的动作分量。
         if normalized_actions:
-            # Concatenate actions
+            # modality_keys 决定列顺序，decode_action 依赖同一顺序拆回各组。
             action_keys = self.modality_configs[embodiment_tag.value]["action"].modality_keys
             normalized_actions = torch.cat(
                 [torch.from_numpy(normalized_actions[key]) for key in action_keys],
                 dim=-1,
             )  # (t, d)
             action_dim = normalized_actions.shape[1]
-            # Pad action to max_action_dim
+            # 先在右侧补列，让不同机器人的每步动作宽度一致。
             normalized_actions = torch.cat(
                 [
                     normalized_actions,
@@ -647,7 +648,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 ],
                 dim=-1,
             )  # (t, max_action_dim)
-            # Pad action to max_action_horizon
+            # 再在末尾补行，让不同长度的动作序列可以堆叠成批。
             action_horizon = normalized_actions.shape[0]
             assert action_horizon <= self.max_action_horizon, (
                 f"Action sequence length {action_horizon} exceeds max_action_horizon"
@@ -664,18 +665,21 @@ class Gr00tN1d7Processor(BaseProcessor):
                 ],
                 dim=0,
             )  # (max_action_horizon, max_action_dim)
-            # Create action mask
+            # 只有 [:action_horizon, :action_dim] 为 1。真实动作也可能为 0，不能按数值判断。
+            # 训练损失始终使用此掩码，严格模式还会在加噪和去噪时屏蔽填充位置。
             action_mask = torch.ones_like(normalized_actions)
             action_mask[action_horizon:] = 0
             action_mask[:, action_dim:] = 0
         else:
             assert not self.training, "Action is required in training mode"
             normalized_actions = None
+            # 推理没有目标动作可供测量，严格模式根据该具身的配置推算有效区域。
             action_mask = (
                 self._build_action_mask(embodiment_tag) if self.strict_action_padding_mask else None
             )
 
-        # Concatenate states with optional dropout/noise augmentation
+        # 3. 拼接状态。启用 exclude_state 时将状态置零，随机丢弃只在训练时按样本生效。
+        #    此时相对动作已经算好，置零不会改变动作的参考帧。
         state_keys = self.modality_configs[embodiment_tag.value]["state"].modality_keys
         exclude_state = self.exclude_state or getattr(
             self.modality_configs[embodiment_tag.value]["state"], "exclude_state", False
@@ -692,6 +696,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             normalized_states = torch.cat(
                 [torch.from_numpy(norm_state_dict[key]) for key in state_keys], dim=-1
             )
+        # 状态只补特征维，保留观测历史长度，得到 (T_state, max_state_dim)。
         normalized_states = torch.cat(
             [
                 normalized_states,
@@ -703,7 +708,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             dim=-1,
         )
 
-        # Crop and resize images.
+        # 4. 选择训练或评估图像变换，整理任务指令，生成供 collator 使用的图文内容。
         if self.training:
             image_transform = self.train_image_transform
         else:
@@ -724,12 +729,12 @@ class Gr00tN1d7Processor(BaseProcessor):
             language=language,
         )
 
+        # 5. 汇合数值和图文两部分。embodiment_id 用于选择动作头中的投影参数。
         transformed_inputs = {
             "state": normalized_states.to(torch.get_default_dtype()),
         }
         if normalized_actions is not None:
             transformed_inputs["action"] = normalized_actions.to(torch.get_default_dtype())
-        # Add VLM inputs
         transformed_inputs.update(vlm_inputs)
         if action_mask is not None:
             transformed_inputs["action_mask"] = action_mask
@@ -744,10 +749,12 @@ class Gr00tN1d7Processor(BaseProcessor):
         image_transform: transforms.Compose | A.Compose,
         language: str,
     ):
+        """按配置的视角顺序处理 images[视角] 中的帧序列，再将各视角按时间交错排列。"""
         temporal_stacked_images = {}
 
         if self.use_albumentations:
-            # Use albumentations transforms
+            # ReplayCompose 可让不同时间和视角的图像复用同一组随机变换参数。
+            # 依赖图像掩码的增强仍逐帧执行，这里的 masks 与动作填充掩码无关。
             replay = None
             for view in image_keys:
                 assert view in images, f"{view} not in {images}"
@@ -756,7 +763,6 @@ class Gr00tN1d7Processor(BaseProcessor):
                 view_masks = masks.get(view) if masks else None
                 view_images = images[view]
 
-                # Apply transforms with replay for consistency
                 transformed_images, replay = apply_with_replay(
                     image_transform, view_images, view_masks, replay
                 )
@@ -766,7 +772,7 @@ class Gr00tN1d7Processor(BaseProcessor):
                 raise ValueError(
                     "Mask transforms require albumentations. Set use_albumentations_transforms=True."
                 )
-            # Use torchvision transforms
+            # torchvision 分支对各帧单独应用变换。
             for view in image_keys:
                 assert view in images, f"{view} not in {images}"
                 temporal_stacked_images[view] = torch.stack(
@@ -780,6 +786,8 @@ class Gr00tN1d7Processor(BaseProcessor):
             assert v.dtype == torch.uint8, f"{v} is not a uint8 tensor"
             assert v.shape[1] == 3, f"{v} is not a 3 channel tensor"
 
+        # V 个 (T, C, H, W) 沿 dim=1 堆成 (T, V, C, H, W)，再合并时间和视角。
+        # 例如两个视角、两帧时，顺序为 t0/前视、t0/腕部、t1/前视、t1/腕部。
         stacked_images = torch.stack(
             [temporal_stacked_images[view] for view in image_keys], dim=1
         ).flatten(0, 1)  # (T*V, C, H, W)
@@ -788,6 +796,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         return vlm_inputs
 
     def save_pretrained(self, save_directory: str | Path) -> list[Path]:
+        """分别保存预处理配置、归一化统计量和投影层索引映射，供加载模型时恢复。"""
         save_directory = Path(save_directory)
         save_directory.mkdir(parents=True, exist_ok=True)
         main_config_file = save_directory / "processor_config.json"
@@ -798,7 +807,7 @@ class Gr00tN1d7Processor(BaseProcessor):
             "processor_class": self.__class__.__name__,
             "processor_kwargs": {
                 "modality_configs": to_json_serializable(self.modality_configs),
-                # Image processing settings
+                # 图像处理
                 "image_crop_size": self.image_crop_size,
                 "image_target_size": self.image_target_size,
                 "use_albumentations": self.use_albumentations,
@@ -807,42 +816,43 @@ class Gr00tN1d7Processor(BaseProcessor):
                 "shortest_image_edge": self.shortest_image_edge,
                 "crop_fraction": self.crop_fraction,
                 "letter_box_transform": self.letter_box_transform,
-                # VLM settings
+                # 视觉语言模型
                 "model_name": self.model_name,
                 "model_type": self.model_type,
                 "formalize_language": self.formalize_language,
-                # State action dimensions
+                # 状态与动作的补齐尺寸和掩码策略
                 "max_state_dim": self.max_state_dim,
                 "max_action_dim": self.max_action_dim,
                 "max_action_horizon": self.max_action_horizon,
                 "strict_action_padding_mask": self.strict_action_padding_mask,
-                # StateActionProcessor settings
+                # 状态编码、动作表示与归一化
                 "use_percentiles": self.use_percentiles,
                 "use_mean_std": self.use_mean_std,
                 "clip_outliers": self.clip_outliers,
                 "apply_sincos_state_encoding": self.apply_sincos_state_encoding,
                 "use_relative_action": self.use_relative_action,
-                # State augmentation
+                # 状态增强
                 "exclude_state": self.exclude_state,
                 "state_dropout_prob": self.state_dropout_prob,
             },
         }
         with open(main_config_file, "w") as f:
             json.dump(config, f, indent=2)
-        # Save statistics
+        # 保存实际参与归一化的统计量，推理解码时需要用它们还原动作。
         with open(statistics_file, "w") as f:
             json.dump(
                 to_json_serializable(self.state_action_processor.statistics),
                 f,
                 indent=2,
             )
-        # Save embodiment id mapping
+        # 保留训练时使用的具身标签到投影层索引的映射。
         with open(embodiment_id_file, "w") as f:
             json.dump(self.embodiment_id_mapping, f, indent=2)
         return [main_config_file, statistics_file, embodiment_id_file]
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str | Path, **kwargs):
+        """从本地目录或 Hugging Face Hub 恢复处理器，并按需覆盖指定配置。"""
         transformers_loading_kwargs = kwargs.pop(
             "transformers_loading_kwargs", {"trust_remote_code": True}
         )
@@ -889,17 +899,14 @@ class Gr00tN1d7Processor(BaseProcessor):
         processor_kwargs["statistics"] = statistics
         processor_kwargs["embodiment_id_mapping"] = embodiment_id_mapping
 
-        # Backfill fields that older checkpoints may not have serialized.
-        # Without these, __init__ defaults silently apply — correct today but
-        # fragile if defaults ever change.
+        # 为旧检查点补上当时的默认值，避免将来修改构造函数默认值影响旧模型。
         processor_kwargs.setdefault("model_name", "nvidia/Cosmos-Reason2-2B")
         processor_kwargs.setdefault("model_type", "qwen")
         processor_kwargs.setdefault("clip_outliers", True)
         processor_kwargs.setdefault("strict_action_padding_mask", False)
 
-        # Directly override other processor kwargs
+        # 模态配置按具身合并，其余参数只接受 override_keys 中的非 None 值。
         if kwargs:
-            # Override modality configs while keeping pretrained embodiment configs
             modality_configs = kwargs.pop("modality_configs", {})
             for embodiment_tag, modality_config in modality_configs.items():
                 processor_kwargs["modality_configs"][embodiment_tag] = modality_config

@@ -57,10 +57,10 @@ class Gr00tN1d7Config(PretrainedConfig):
     shortest_image_edge: int | None = None
     crop_fraction: float | None = None
 
-    random_rotation_angle: int | None = None
-    color_jitter_params: dict[str, float] | None = None
-    use_albumentations_transforms: bool = True
-    letter_box_transform: bool = False
+    random_rotation_angle: int | None = None                    # 图像随机旋转角度, None 表示不进行旋转
+    color_jitter_params: dict[str, float] | None = None         # 图像颜色抖动参数, None 表示不进行颜色抖动
+    use_albumentations_transforms: bool = True                  # 使用 Albumentations 进行图像预处理和增强
+    letter_box_transform: bool = False                          # 缩放前是否填充黑边，将图像补为正方形
     # Extra augmentation config (mask-based and others).
     extra_augmentation_config: dict | None = None
     formalize_language: bool = True
@@ -78,25 +78,25 @@ class Gr00tN1d7Config(PretrainedConfig):
     # models to exclude padded action dimensions and horizon tokens end to end.
     # None means inherit from the checkpoint being fine-tuned (absent in older ones);
     # the action head resolves it to False, so a saved config states how the run behaved.
-    strict_action_padding_mask: bool | None = None
-    hidden_size: int = 1024
-    input_embedding_dim: int = 1536
+    strict_action_padding_mask: bool | None = None  # 是否在动作编码和 DiT 自注意力中严格屏蔽 Padding，None 继承 checkpoint
+    hidden_size: int = 1024                         # 状态编码器和动作解码器的 MLP 隐藏维度，与 DiT 输出维度一致
+    input_embedding_dim: int = 1536                 # State/Action 编码后的特征维度，等于 DiT 注意力头数 × 每头维度
 
     # State history: number of consecutive state timesteps fed to the state encoder
-    state_history_length: int = 1
+    state_history_length: int = 1                   # 输入的状态帧数（含当前帧），多帧沿特征维度拼接后送入 State Encoder
 
     # Global parameters
-    add_pos_embed: bool = True
-    attn_dropout: float = 0.2
-    use_vlln: bool = True
+    add_pos_embed: bool = True                      # 为动作序列添加可学习的位置编码，区分不同预测时间步
+    attn_dropout: float = 0.2                       # 注意力 Dropout 概率，当前版本未直接使用该参数
+    use_vlln: bool = True                           # 对 Backbone 输出的视觉语言特征进行 LayerNorm 归一化
     # Keep left-padded VL tokens out of the action head. Checkpoints without the field
     # keep their legacy behavior, where vl_self_attention and the plain DiT attend to
     # the padding. None means inherit from the checkpoint being fine-tuned; the action
     # head resolves it to False, so a saved config always states how the run behaved.
-    strict_vl_padding_mask: bool | None = None
-    max_seq_len: int = 1024
-    use_alternate_vl_dit: bool = True  # True for AlternateVLDiT, False for DiT
-    attend_text_every_n_blocks: int = 2
+    strict_vl_padding_mask: bool | None = None      # 是否在动作头中严格屏蔽视觉语言 Padding Token，None 继承 checkpoint
+    max_seq_len: int = 1024                         # 动作序列最大长度，超过该长度的动作将被截断
+    use_alternate_vl_dit: bool = True               # 交替关注视觉和语言特征的 DiT 架构
+    attend_text_every_n_blocks: int = 2             # 每 N 个交叉注意力层中有 1 个关注非图像 Token
 
     diffusion_model_cfg: dict = field(
         default_factory=lambda: {
@@ -113,24 +113,24 @@ class Gr00tN1d7Config(PretrainedConfig):
     )
 
     # Flow matching parameters
-    num_inference_timesteps: int = 4
-    noise_beta_alpha: float = 1.5
-    noise_beta_beta: float = 1.0
-    noise_s: float = 0.999
-    num_timestep_buckets: int = 1000
+    num_inference_timesteps: int = 4                    # 推理时从随机噪声生成动作轨迹的迭代次数
+    noise_beta_alpha: float = 1.5                       # 训练时间采样 Beta 分布的 α 参数
+    noise_beta_beta: float = 1.0                        # 训练时间采样 Beta 分布的 β 参数
+    noise_s: float = 0.999                              # 缩放采样时间，使其小于 1
+    num_timestep_buckets: int = 1000                    # 将连续时间离散化为 1000 个时间区间
 
     # Training parameters
-    tune_projector: bool = True
-    tune_diffusion_model: bool = True
-    tune_vlln: bool = True
+    tune_projector: bool = True                         # 微调状态编码器、动作编码器、动作解码器及位置编码
+    tune_diffusion_model: bool = True                   # 微调动作生成模型 DiT
+    tune_vlln: bool = True                              # 微调视觉语言 LayerNorm 和 VL Self-Attention
 
     # State augmentation parameters
-    state_dropout_prob: float = 0.8  # State dropout probability
-    exclude_state: bool = False  # Zero out all state inputs (ablation)
-    use_mean_std: bool = False  # Use mean/std normalization instead of min/max
+    state_dropout_prob: float = 0.8                     # 训练时随机丢弃状态信息的概率，降低对自身状态的依赖
+    exclude_state: bool = False                         # 是否在训练时完全屏蔽状态信息，强制模型仅依赖视觉和语言信息
+    use_mean_std: bool = False                          # 均值标准差归一化开关，当前实现未直接使用
 
     # Multi-embodiment parameters
-    max_num_embodiments: int = 32
+    max_num_embodiments: int = 32                       # 最大支持的机器人数量，超过该数量的机器人将被忽略
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

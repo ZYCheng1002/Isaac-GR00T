@@ -22,26 +22,17 @@ import warnings
 class TrainingConfig:
     """Training configuration."""
 
-    # Output
-    output_dir: str = "./outputs"
-    experiment_name: Optional[str] = None
+    # 输出配置
+    output_dir: str = "./outputs"                       # 训练结果、日志和 checkpoint 的保存目录
+    experiment_name: Optional[str] = None               # 实验名称，设置后作为输出目录的子目录
 
-    # Basic training
-    max_steps: int = 30000  # this will override num_epochs
+    # 基础训练配置
+    max_steps: int = 30000                              # 最大参数更新次数，优先于 epoch 数量
+    global_batch_size: int = 1024                       # 所有 GPU 单次前向/反向传播的样本总数
+    per_gpu_batch_size: Optional[int] = None            # 单张 GPU 的 Batch Size，已弃用，设置后优先使用
+    gradient_accumulation_steps: int = 1                # 梯度累积次数，累积多少次反向传播后更新一次参数
 
-    global_batch_size: int = 1024
-    """Total batch summed across all GPUs in one forward/backward, BEFORE
-    gradient accumulation. See :attr:`accumulated_batch_size` for the
-    post-accumulation per-optimizer-step value."""
-
-    per_gpu_batch_size: Optional[int] = None
-    """Deprecated. When set, overrides ``global_batch_size`` as the per-GPU batch."""
-
-    gradient_accumulation_steps: int = 1
-    """Forward passes per optimizer step. Passed through to HuggingFace
-    ``TrainingArguments``; see :attr:`accumulated_batch_size`."""
-
-    # Optimization
+    # 优化器配置
     learning_rate: float = 1e-4
     lr_scheduler_type: str = "cosine"
     weight_decay: float = 1e-5
@@ -94,14 +85,14 @@ class TrainingConfig:
     gradient_checkpointing: bool = False
 
     # Transformers loading parameters
-    transformers_trust_remote_code: bool = True
-    transformers_local_files_only: bool = False
-    transformers_cache_dir: str | None = None
-    transformers_access_token: str | None = None  # Access token for HuggingFace Hub
+    transformers_trust_remote_code: bool = True     # 允许执行 HF 模型仓库中的自定义 Python 代码
+    transformers_local_files_only: bool = False     # 是否仅加载本地文件，禁止联网下载
+    transformers_cache_dir: str | None = None       # Transformers 缓存目录
+    transformers_access_token: str | None = None    # HF 访问令牌，用于下载需要授权的模型
 
     # DDP
-    use_ddp: bool = False
-    ddp_bucket_cap_mb: int = 100
+    use_ddp: bool = False                           # 多卡训练是否使用 PyTorch DDP，False 时默认使用 DeepSpeed
+    ddp_bucket_cap_mb: int = 100                    # DDP 梯度通信桶的容量上限，单位 MB
 
     # Hardware
     num_gpus: int = 1
@@ -124,7 +115,7 @@ class TrainingConfig:
     assert_loss_less_than: float | None = None
 
     # RL
-    add_rl_callback: bool = False
+    add_rl_callback: bool = False                                               # 是否添加强化学习回调，当前版本未实现
 
     # Open-loop evaluation
     enable_open_loop_eval: bool = False
