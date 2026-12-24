@@ -2,25 +2,40 @@
 
 工位配有两台正立安装的睿尔曼 RM75 机械臂和三台相机。一台相机从上方俯视工位，另外两台分别安装在左右臂的腕部。
 
-以下命令在仓库根目录执行。
+本示例直接使用 `NEW_EMBODIMENT`。[dual_rm75_config.py](dual_rm75_config.py) 定义相机、状态、动作和语言配置，
+转换和微调都加载这份配置。无需修改 GR00T 的标签或投影表。以下命令在仓库根目录执行。
 
-## 下载模型
+## 从 LeRobot v2.1 生成训练集
+
+在装有 GR00T 依赖的 Python 环境中运行。
+
+```bash
+python -m scripts.lerobot_conversion.prepare_dual_rm75 \
+    "$HOME/mnt/DATA/datasets/lerobot_datasets/2.1/vla-factory/motor-insp/v4_merge" \
+    data/dual_rm75
+```
+
+输出目录必须是新目录。脚本保留每条轨迹的全部帧，将状态和动作从 30 维转为 20 维，
+生成 `meta/modality.json`、`meta/stats.json` 和 `meta/relative_stats.json`。
+视频通过软链接复用，训练时请保持原视频路径可访问。相对统计量要遍历双臂的所有完整动作窗口，计算耗时较长。
+
+## 准备模型
 
 微调需要 [GR00T-N1.7-3B](https://huggingface.co/nvidia/GR00T-N1.7-3B)
 和 [Cosmos-Reason2-2B](https://huggingface.co/nvidia/Cosmos-Reason2-2B)。
-Cosmos 使用 Qwen3-VL 架构，无需单独下载 Qwen。请先在 Cosmos 模型页申请访问权限。
+训练和推理都会按 `nvidia/Cosmos-Reason2-2B` 加载视觉语言模型。`BASE_MODEL_PATH` 只指定 GR00T 基座。
 
-在 [download_models.py](download_models.py) 第一行的 `hf_token = ""` 中填写 Hugging Face
-只读令牌，提交代码前请清空。留空时脚本会使用环境变量 `HF_TOKEN`、`hf_token` 或本机登录凭据。
-在安装了 `huggingface_hub` 的 Python 环境中运行以下命令。
+如果两个模型已分别保存在 `~/mnt/DATA/model_zoo/GR00T-N1.7-3B` 和
+`~/mnt/DATA/model_zoo/Cosmos-Reason2-2B`，且仓库根目录还没有 `nvidia`，可一次性创建下方软链接，
+让默认模型路径直接指向本地文件。使用 Hugging Face 缓存时可跳过此步。
 
 ```bash
-python examples/DUAL_RM75/download_models.py
+ln -sT "$HOME/mnt/DATA/model_zoo" nvidia
 ```
 
-单独下载时，在脚本名后加 `gr00t` 或 `cosmos`。两个模型共约 12 GB，
-默认使用 Hugging Face 缓存。如需指定位置，请在下载和训练前设置相同的
-`HF_HUB_CACHE`，例如 `export HF_HUB_CACHE=/path/to/hf_cache`。
+首次下载请先申请 Cosmos 访问权限，设置 `HF_TOKEN` 或登录 Hugging Face。
+可将 [download_models.py](download_models.py) 的 `model_dir` 设为 `"nvidia"`，
+再运行 `python examples/DUAL_RM75/download_models.py`。留空时脚本会把两个模型下载到当前目录下。
 
 ## 微调
 
@@ -30,19 +45,35 @@ python examples/DUAL_RM75/download_models.py
 bash examples/DUAL_RM75/finetune.sh
 ```
 
+脚本调用通用的 `examples/finetune.sh`，传入 `--embodiment-tag NEW_EMBODIMENT` 和
+`--modality-config-path examples/DUAL_RM75/dual_rm75_config.py`。
 默认使用 `nvidia/GR00T-N1.7-3B`，输出到 `outputs/dual_rm75`，关闭 W&B。
 可通过 `BASE_MODEL_PATH`、`DATASET_PATH`、`OUTPUT_DIR`、`NUM_GPUS` 和
-`GLOBAL_BATCH_SIZE` 调整。模型使用独立的投影编号 30。自定义基座需确认该编号可用。
+`GLOBAL_BATCH_SIZE` 调整。每个使用 `NEW_EMBODIMENT` 的工位应保留自己的微调检查点。
 
-## 从 LeRobot v2.1 生成训练集
+为减少三路视频解码时的内存占用，示例默认使用 `DATALOADER_NUM_WORKERS=1`、
+`EPISODE_SAMPLING_RATE=0.05` 和 `SHARD_SIZE=256`。采样率控制每条轨迹如何拆分，
+完整的 16 步窗口都会参与分片。可通过同名环境变量调整。
+
+## 推理
+
+选择本工位微调生成的检查点。标准策略从检查点读取模态配置、统计量和投影编号，推理时无需再传配置文件。
+可先用一段数据做开环验证。
 
 ```bash
-python -m scripts.lerobot_conversion.prepare_dual_rm75 \
-    /path/to/v4_merge data/dual_rm75
+python gr00t/eval/open_loop_eval.py \
+    --model-path outputs/dual_rm75/checkpoint-10000 \
+    --embodiment-tag NEW_EMBODIMENT --dataset-path data/dual_rm75 \
+    --steps 16 --execution-horizon 16
 ```
 
-输出目录必须是新目录。脚本保留每条轨迹的全部帧，转换低维数据，生成模态描述和统计量，软链接原视频。
-保留原视频的挂载路径。训练时请使用转换后的目录。
+启动本机推理服务时，将检查点目录换成实际路径。
+
+```bash
+python gr00t/eval/run_gr00t_server.py \
+    --model-path outputs/dual_rm75/checkpoint-10000 \
+    --embodiment-tag NEW_EMBODIMENT --host 127.0.0.1 --port 5555
+```
 
 ## 输入和输出
 
@@ -62,5 +93,32 @@ Parquet 保留绝对目标。训练时每臂的 16 步动作都以当前观测�
 按 `T_state(t)⁻¹ @ T_action(t+k)` 计算，平移也在当前末端坐标系中表达。
 相对目标按每个预测步各维的最小值和最大值归一化。夹爪保留原始目标开度（0–99）。
 
-输入的绝对状态可复用转换脚本的 `convert_pose`。标准策略返回已还原的绝对 XYZ + ROT6D
-和夹爪开度，无需累加。控制器若接收 XYZW，先将 ROT6D 转回四元数。
+客户端输入一帧原始 30 维 `raw_state`、三张同步的 `uint8` RGB 图像（形状为 `H × W × 3`）
+和任务字符串 `task`。若已有绝对 XYZ + Rot6D 状态，直接使用表中的分组即可。
+
+```python
+from gr00t.policy.server_client import PolicyClient
+from scripts.lerobot_conversion.prepare_dual_rm75 import convert_pose
+
+state = convert_pose(raw_state)[None, None, :]
+obs = {
+    "video": {
+        "top": top[None, None],
+        "left_wrist": left_wrist[None, None],
+        "right_wrist": right_wrist[None, None],
+    },
+    "state": {
+        "left_eef": state[..., :9],
+        "right_eef": state[..., 9:18],
+        "left_gripper": state[..., 18:19],
+        "right_gripper": state[..., 19:20],
+    },
+    "language": {"annotation.human.task_description": [[task]]},
+}
+with PolicyClient(host="127.0.0.1", port=5555) as client:
+    actions, _ = client.get_action(obs)
+```
+
+`actions` 使用表中四个字段名。两臂各返回 `(1, 16, 9)` 的**绝对 XYZ + Rot6D**，
+两夹爪各返回 `(1, 16, 1)` 的**绝对开度**。无需再次乘以当前位姿或逐步累加。
+控制器若接收 XYZW，先将 Rot6D 转回四元数。

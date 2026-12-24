@@ -6,23 +6,12 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sys
 
-from gr00t.configs.data.embodiment_configs import MODALITY_CONFIGS
-from gr00t.data.embodiment_tags import EmbodimentTag
-from gr00t.data.stats import generate_rel_stats, generate_stats
 import numpy as np
-import pandas as pd
 from scipy.spatial.transform import Rotation
 
 
-TAG = EmbodimentTag.DUAL_RM75
-CONFIG = MODALITY_CONFIGS[TAG.value]
-GROUPS = {
-    "left_eef": {"start": 0, "end": 9},
-    "right_eef": {"start": 9, "end": 18},
-    "left_gripper": {"start": 18, "end": 19},
-    "right_gripper": {"start": 19, "end": 20},
-}
 SIDES = ("left", "right")
 GRIPPERS = [f"{side}_gripper.{side}_opening" for side in SIDES]
 
@@ -41,6 +30,11 @@ def convert_pose(values: np.ndarray) -> np.ndarray:
 
 
 def prepare_data(source: Path, output: Path) -> None:
+    # 仅转换数据时注册 NEW_EMBODIMENT，推理端可单独导入 convert_pose。
+    from examples.DUAL_RM75.dual_rm75_config import CONFIG, GROUPS, TAG
+    from gr00t.data.stats import generate_rel_stats, generate_stats
+    import pandas as pd
+
     meta = source / "meta"
     info = json.loads((meta / "info.json").read_text())
     episodes = [json.loads(line) for line in (meta / "episodes.jsonl").read_text().splitlines()]
@@ -54,7 +48,7 @@ def prepare_data(source: Path, output: Path) -> None:
         "annotation": {"human.task_description": {"original_key": "task_index"}},
     }
     # 兼容原始采集数据的旧名称，仅在转换后的副本中使用新名称。
-    if info["robot_type"] == "lingx_v1":
+    if info["robot_type"] in ("lingx_v1", "dual_rm75"):
         info["robot_type"] = TAG.value
     if info["robot_type"] != TAG.value or any(
         v["original_key"] not in info["features"] for v in cameras.values()
@@ -101,6 +95,9 @@ def prepare_data(source: Path, output: Path) -> None:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        # 按脚本路径运行时，examples 不在安装的 gr00t 包内。
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="原始 LeRobot v2.1 目录")
     parser.add_argument("output", type=Path, help="新建的 GR00T 训练目录")
