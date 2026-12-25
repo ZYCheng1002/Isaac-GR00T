@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export USE_WANDB="${USE_WANDB:-0}"
-# 三路 640×480 视频的长轨迹会占用较多预取内存。
-export DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-1}"
-export EPISODE_SAMPLING_RATE="${EPISODE_SAMPLING_RATE:-0.05}"
-export SHARD_SIZE="${SHARD_SIZE:-256}"
-
-exec bash examples/finetune.sh \
-    --base-model-path "${BASE_MODEL_PATH:-nvidia/GR00T-N1.7-3B}" \
-    --dataset-path "${DATASET_PATH:-data/dual_rm75}" \
-    --modality-config-path examples/DUAL_RM75/dual_rm75_config.py \
+CUDA_VISIBLE_DEVICES=0 python gr00t/experiment/launch_finetune.py \
+    --base-model-path nvidia/GR00T-N1.7-3B \
+    --dataset-path data/dual_rm75 \
     --embodiment-tag NEW_EMBODIMENT \
-    --output-dir "${OUTPUT_DIR:-outputs/dual_rm75}" \
+    --modality-config-path examples/DUAL_RM75/dual_rm75_config.py \
+    --num-gpus 1 \
+    --output-dir outputs/dual_rm75 \
+    --max-steps 2000 \
+    --global-batch-size 32 \
+    --dataloader-num-workers 4 \
     "$@"

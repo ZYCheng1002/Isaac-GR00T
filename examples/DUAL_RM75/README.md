@@ -23,7 +23,7 @@ python -m scripts.lerobot_conversion.prepare_dual_rm75 \
 
 微调需要 [GR00T-N1.7-3B](https://huggingface.co/nvidia/GR00T-N1.7-3B)
 和 [Cosmos-Reason2-2B](https://huggingface.co/nvidia/Cosmos-Reason2-2B)。
-训练和推理都会按 `nvidia/Cosmos-Reason2-2B` 加载视觉语言模型。`BASE_MODEL_PATH` 只指定 GR00T 基座。
+训练和推理都会按 `nvidia/Cosmos-Reason2-2B` 加载视觉语言模型。`--base-model-path` 只指定 GR00T 基座。
 
 如果两个模型已分别保存在 `~/mnt/DATA/model_zoo/GR00T-N1.7-3B` 和
 `~/mnt/DATA/model_zoo/Cosmos-Reason2-2B`，且仓库根目录还没有 `nvidia`，可一次性创建下方软链接，
@@ -37,23 +37,17 @@ ln -sT "$HOME/mnt/DATA/model_zoo" nvidia
 可将 [download_models.py](download_models.py) 的 `model_dir` 设为 `"nvidia"`，
 再运行 `python examples/DUAL_RM75/download_models.py`。留空时脚本会把两个模型下载到当前目录下。
 
-## 微调
+## 单卡微调
 
-激活 GR00T 训练环境，确保已生成 `data/dual_rm75`。
+生成 `data/dual_rm75` 后，在仓库根目录运行以下命令。
 
 ```bash
 bash examples/DUAL_RM75/finetune.sh
 ```
 
-脚本调用通用的 `examples/finetune.sh`，传入 `--embodiment-tag NEW_EMBODIMENT` 和
-`--modality-config-path examples/DUAL_RM75/dual_rm75_config.py`。
-默认使用 `nvidia/GR00T-N1.7-3B`，输出到 `outputs/dual_rm75`，关闭 W&B。
-可通过 `BASE_MODEL_PATH`、`DATASET_PATH`、`OUTPUT_DIR`、`NUM_GPUS` 和
-`GLOBAL_BATCH_SIZE` 调整。每个使用 `NEW_EMBODIMENT` 的工位应保留自己的微调检查点。
-
-为减少三路视频解码时的内存占用，示例默认使用 `DATALOADER_NUM_WORKERS=1`、
-`EPISODE_SAMPLING_RATE=0.05` 和 `SHARD_SIZE=256`。采样率控制每条轨迹如何拆分，
-完整的 16 步窗口都会参与分片。可通过同名环境变量调整。
+[finetune.sh](finetune.sh) 直接运行 `gr00t/experiment/launch_finetune.py`。可在脚本中修改 GPU 编号、路径和训练参数。
+如果三路视频解码时内存不足，可将 `--dataloader-num-workers` 降至 `1`，并加上 `--shard-size 256 --episode-sampling-rate 0.05`。
+每个使用 `NEW_EMBODIMENT` 的工位应保留自己的微调检查点。
 
 ## 推理
 
@@ -62,7 +56,7 @@ bash examples/DUAL_RM75/finetune.sh
 
 ```bash
 python gr00t/eval/open_loop_eval.py \
-    --model-path outputs/dual_rm75/checkpoint-10000 \
+    --model-path outputs/dual_rm75/checkpoint-2000 \
     --embodiment-tag NEW_EMBODIMENT --dataset-path data/dual_rm75 \
     --steps 16 --execution-horizon 16
 ```
@@ -71,7 +65,7 @@ python gr00t/eval/open_loop_eval.py \
 
 ```bash
 python gr00t/eval/run_gr00t_server.py \
-    --model-path outputs/dual_rm75/checkpoint-10000 \
+    --model-path outputs/dual_rm75/checkpoint-2000 \
     --embodiment-tag NEW_EMBODIMENT --host 127.0.0.1 --port 5555
 ```
 

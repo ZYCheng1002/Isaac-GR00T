@@ -568,15 +568,14 @@ class LeRobotEpisodeLoader:
         Load complete episode data as a processed DataFrame.
 
         Combines parquet data loading and video decoding to create a unified DataFrame
-        containing all modality data for the episode. Video frames are converted to
-        PIL Images and stored in the DataFrame.
+        containing all modality data for the episode. Each video frame is stored
+        as an independent NumPy array.
 
         Args:
             idx: Episode index to load
 
         Returns:
-            DataFrame with columns for all modalities and timestamps, with video frames
-            as PIL Images ready for further processing
+            DataFrame with columns for all modalities and timestamps.
 
         Raises:
             IndexError: If episode index is out of bounds
@@ -625,26 +624,29 @@ class LeRobotEpisodeLoader:
                 )
             video_data = self._load_video_data(episode_id, frame_indices)
 
-        # Add video frames to dataframe as PIL Images
-        for key in video_data.keys():
+        # A single frame view in the shuffle buffer would keep the whole decode alive.
+        # Pop each camera batch so it can be freed as soon as its frames are copied.
+        for key in list(video_data):
+            frames = [frame.copy() for frame in video_data.pop(key)]
             if frame_indices is None:
-                assert len(video_data[key]) == len(df), (
-                    f"Video data for {key} has length {len(video_data[key])} but dataframe has length {len(df)}"
+                assert len(frames) == len(df), (
+                    f"Video data for {key} has length {len(frames)} but dataframe has length {len(df)}"
                 )
-                df[f"video.{key}"] = [frame for frame in video_data[key]]
+                df[f"video.{key}"] = frames
             else:
                 column = [None] * len(df)
-                for row, frame in zip(frame_indices, video_data[key]):
+                for row, frame in zip(frame_indices, frames):
                     column[row] = frame
                 df[f"video.{key}"] = column
 
         # Load synchronized mask data
         mask_data = self._load_mask_data(episode_id, np.arange(actual_length))
-        for key in mask_data.keys():
-            assert len(mask_data[key]) == len(df), (
-                f"Mask data for {key} has length {len(mask_data[key])} but dataframe has length {len(df)}"
+        for key in list(mask_data):
+            masks = [mask.copy() for mask in mask_data.pop(key)]
+            assert len(masks) == len(df), (
+                f"Mask data for {key} has length {len(masks)} but dataframe has length {len(df)}"
             )
-            df[f"mask.{key}"] = [mask for mask in mask_data[key]]
+            df[f"mask.{key}"] = masks
 
         return df
 
